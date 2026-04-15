@@ -1,0 +1,14 @@
+[package]
+name = "des_residual_stresses_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_thermal_fea"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ndarray = "0.16"
+numpy = "0.24"
+pyo3 = { version = "0.24", features = ["extension-module"] }
+kiddo = "4"
