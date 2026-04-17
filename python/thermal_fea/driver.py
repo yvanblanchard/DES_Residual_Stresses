@@ -36,6 +36,7 @@ def mech_solve(reduced_nodes, reduced_elements, reduced_orientations,
 
     Ku = build_sparse(fea.assemble_stiffness(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,
+        t_ip_new,
     ))
     F_th = fea.assemble_thermal_load(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,
@@ -187,7 +188,7 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
 
             # Unique nodes (tolerance-based)
             reduced_nodes, inverse = _unique_rows_tol(combined_coords)
-            total_el_count = (existing_coords.shape[0] // 8 if existing_coords.size > 0 else 0) + new_el_raw.shape[0]
+            _ = (existing_coords.shape[0] // 8 if existing_coords.size > 0 else 0) + new_el_raw.shape[0]
             reduced_elements = inverse.reshape(-1, 8)
 
             # Keep parallel mech arrays aligned with the remeshed elements,

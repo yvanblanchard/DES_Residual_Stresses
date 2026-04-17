@@ -38,12 +38,21 @@ fn build_bu(b: &[[f64; 8]; 3]) -> [[f64; 24]; 6] {
 }
 
 /// Integrate the 24x24 element stiffness for a single hex8.
+///
+/// `r` is the temperature-independent rotation (computed once per element).
+/// `params` and `t_ip` allow per-IP temperature-dependent stiffness.
 pub fn element_stiffness(
     coords: &[[f64; 3]; 8],
-    c_global: &[[f64; 6]; 6],
+    params: &MechParams,
+    r: &[[f64; 3]; 3],
+    t_ip: &[f64; 8],
 ) -> [[f64; 24]; 24] {
     let mut el_k = [[0.0f64; 24]; 24];
-    for gp in &GAUSS_PTS_3D {
+    for (ip, gp) in GAUSS_PTS_3D.iter().enumerate() {
+        let scalar = params.eval_at(t_ip[ip]);
+        let c_local = stiffness(&scalar);
+        let c_global = rotate_stiffness(&c_local, r);
+
         let dn = shape_derivatives(gp[0], gp[1], gp[2]);
         let (dv, b) = jacobian_and_b(&dn, coords);
         let bu = build_bu(&b);
@@ -76,13 +85,15 @@ pub fn element_stiffness(
 /// Assemble the global mechanical stiffness as COO triples.
 ///
 /// `orientations` is (n_els, 3) bead unit vectors — each element's local frame
-/// is built once via `build_local_frame`; DOFs are ordered node-major
+/// is built once via `build_local_frame`. `t_ip` is (n_els, 8) IP temperatures
+/// for temperature-dependent material evaluation. DOFs are ordered node-major
 /// (3*node + component), matching scipy / faer conventions.
 pub fn generate_stiffness_matrices(
     nodes: &Array2<f64>,
     elements: &Array2<usize>,
     orientations: &Array2<f64>,
     params: &MechParams,
+    t_ip: &Array2<f64>,
 ) -> SparseTriples {
     let n_els = elements.nrows();
     let n_nodes = nodes.nrows();
@@ -93,8 +104,6 @@ pub fn generate_stiffness_matrices(
     let mut cols = Vec::with_capacity(nnz);
     let mut vals = Vec::with_capacity(nnz);
 
-    let c_local = stiffness(params);
-
     for k in 0..n_els {
         let mut nds = [0usize; 8];
         let mut coords = [[0.0f64; 3]; 8];
@@ -104,9 +113,11 @@ pub fn generate_stiffness_matrices(
         }
         let orient = [orientations[[k, 0]], orientations[[k, 1]], orientations[[k, 2]]];
         let r = build_local_frame(orient);
-        let c_global = rotate_stiffness(&c_local, &r);
 
-        let el_k = element_stiffness(&coords, &c_global);
+        let mut tip = [0.0f64; 8];
+        for ip in 0..8 { tip[ip] = t_ip[[k, ip]]; }
+
+        let el_k = element_stiffness(&coords, params, &r, &tip);
 
         for i in 0..24 {
             let gi = 3 * nds[i / 3] + (i % 3);
@@ -125,7 +136,7 @@ pub fn generate_stiffness_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
+    use ndarray::{array, Array2};
 
     // Unit cube in standard hex8 ordering.
     fn unit_cube() -> (Array2<f64>, Array2<usize>) {
@@ -145,14 +156,13 @@ mod tests {
 
     fn build_element_k(orient: [f64; 3]) -> [[f64; 24]; 24] {
         let p = MechParams::default();
-        let c_local = stiffness(&p);
         let r = build_local_frame(orient);
-        let c_global = rotate_stiffness(&c_local, &r);
         let coords = [
             [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
         ];
-        element_stiffness(&coords, &c_global)
+        let t_ip = [300.0f64; 8];
+        element_stiffness(&coords, &p, &r, &t_ip)
     }
 
     #[test]
@@ -234,7 +244,8 @@ mod tests {
         let (nodes, elements) = unit_cube();
         let orient = array![[1.0, 0.0, 0.0]];
         let p = MechParams::default();
-        let t = generate_stiffness_matrices(&nodes, &elements, &orient, &p);
+        let t_ip = Array2::from_elem((1, 8), 300.0);
+        let t = generate_stiffness_matrices(&nodes, &elements, &orient, &p, &t_ip);
         assert_eq!(t.shape, (24, 24));
         assert_eq!(t.rows.len(), 576);
         assert_eq!(t.cols.len(), 576);

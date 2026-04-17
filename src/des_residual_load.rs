@@ -160,27 +160,24 @@ mod tests {
 
     #[test]
     fn matches_thermal_load_when_sigma_equals_thermal_sigma() {
-        // Consistency: F_residual(σ_th_global) must equal F_thermal(ΔT) since
-        // both reduce to ∫ B_u^T σ dV. This pins down our sign and rotation
-        // conventions against the already-validated thermal-load module.
         use crate::des_material::{bond_stress, build_local_frame, stiffness, thermal_strain_local};
         use crate::des_thermal_load::element_thermal_load;
         use crate::types::MechParams;
 
         let coords = unit_cube_coords();
         let p = MechParams::default();
-        let c_local = stiffness(&p);
+        let ps = p.eval_at(325.0);
+        let c_local = stiffness(&ps);
         let r = build_local_frame([0.6, 0.8, 0.0]);
         let t_sigma = bond_stress(&r);
         let t_old = [350.0; 8];
         let t_new = [300.0; 8];
 
-        // Build σ_th_global at every IP via the same path as des_thermal_load.
         let mut s_ip = [[0.0f64; 6]; 8];
         for ip in 0..8 {
             let dt = t_new[ip] - t_old[ip];
             let t_avg = 0.5 * (t_new[ip] + t_old[ip]);
-            let eps = thermal_strain_local(&p, t_avg, dt);
+            let eps = thermal_strain_local(&ps, t_avg, dt);
             let mut sigma_local = [0.0f64; 6];
             for i in 0..6 {
                 let mut s = 0.0;
@@ -195,7 +192,7 @@ mod tests {
         }
 
         let f_res = element_residual_load(&coords, &s_ip);
-        let f_th = element_thermal_load(&coords, &c_local, &r, &p, &t_old, &t_new);
+        let f_th = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
         let fmax = f_th.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for i in 0..24 {
             assert!((f_res[i] - f_th[i]).abs() < 1e-9 * fmax.max(1.0),

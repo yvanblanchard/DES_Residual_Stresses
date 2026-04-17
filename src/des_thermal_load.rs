@@ -33,12 +33,12 @@ fn mat6_vec(m: &[[f64; 6]; 6], v: &[f64; 6]) -> [f64; 6] {
 /// Integrate the 24-vector thermal load for one hex8 element.
 ///
 /// `t_old` / `t_new` are the 8 IP temperatures before/after the thermal step,
-/// in the same Gauss-point order as `GAUSS_PTS_3D`.
+/// in the same Gauss-point order as `GAUSS_PTS_3D`. Material properties are
+/// evaluated at the average IP temperature for temperature-dependent tables.
 pub fn element_thermal_load(
     coords: &[[f64; 3]; 8],
-    c_local: &[[f64; 6]; 6],
-    r: &[[f64; 3]; 3],
     params: &MechParams,
+    r: &[[f64; 3]; 3],
     t_old: &[f64; 8],
     t_new: &[f64; 8],
 ) -> [f64; 24] {
@@ -48,11 +48,13 @@ pub fn element_thermal_load(
     for (ip, gp) in GAUSS_PTS_3D.iter().enumerate() {
         let dt = t_new[ip] - t_old[ip];
         let t_avg = 0.5 * (t_new[ip] + t_old[ip]);
-        let eps_th = thermal_strain_local(params, t_avg, dt);
+        let scalar = params.eval_at(t_avg);
+        let eps_th = thermal_strain_local(&scalar, t_avg, dt);
         if eps_th.iter().all(|v| *v == 0.0) {
             continue;
         }
-        let sigma_local = mat6_vec(c_local, &eps_th);
+        let c_local = stiffness(&scalar);
+        let sigma_local = mat6_vec(&c_local, &eps_th);
         let sigma_global = mat6_vec(&t_sigma, &sigma_local);
 
         let dn = shape_derivatives(gp[0], gp[1], gp[2]);
@@ -85,7 +87,6 @@ pub fn assemble_thermal_load(
     let n_els = elements.nrows();
     let n_nodes = nodes.nrows();
     let mut f = Array1::<f64>::zeros(3 * n_nodes);
-    let c_local = stiffness(params);
 
     for k in 0..n_els {
         let mut nds = [0usize; 8];
@@ -104,7 +105,7 @@ pub fn assemble_thermal_load(
             t_new[ip] = t_ip_new[[k, ip]];
         }
 
-        let f_e = element_thermal_load(&coords, &c_local, &r, params, &t_old, &t_new);
+        let f_e = element_thermal_load(&coords, params, &r, &t_old, &t_new);
         for i in 0..24 {
             let g = 3 * nds[i / 3] + (i % 3);
             f[g] += f_e[i];
@@ -135,10 +136,9 @@ mod tests {
     fn zero_dt_gives_zero_load() {
         let (coords, _, _) = unit_cube();
         let p = MechParams::default();
-        let c = stiffness(&p);
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t = [300.0; 8];
-        let f = element_thermal_load(&coords, &c, &r, &p, &t, &t);
+        let f = element_thermal_load(&coords, &p, &r, &t, &t);
         for v in f.iter() { assert_eq!(*v, 0.0); }
     }
 
@@ -146,25 +146,21 @@ mod tests {
     fn above_tg_gives_zero_load() {
         let (coords, _, _) = unit_cube();
         let p = MechParams::default();
-        let c = stiffness(&p);
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_old = [p.t_glass + 50.0; 8];
-        let t_new = [p.t_glass + 40.0; 8]; // cooling, but still above Tg
-        let f = element_thermal_load(&coords, &c, &r, &p, &t_old, &t_new);
+        let t_new = [p.t_glass + 40.0; 8];
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
         for v in f.iter() { assert_eq!(*v, 0.0); }
     }
 
     #[test]
     fn thermal_load_self_equilibrates() {
-        // Element with no kinematic constraints: F_th must produce zero net
-        // force in every global direction (translation reactions vanish).
         let (coords, _, _) = unit_cube();
         let p = MechParams::default();
-        let c = stiffness(&p);
-        let r = build_local_frame([0.6, 0.8, 0.0]); // arbitrary in-plane bead
+        let r = build_local_frame([0.6, 0.8, 0.0]);
         let t_old = [350.0; 8];
-        let t_new = [300.0; 8]; // 50 K cool-down
-        let f = element_thermal_load(&coords, &c, &r, &p, &t_old, &t_new);
+        let t_new = [300.0; 8];
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
         let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for d in 0..3 {
             let s: f64 = (0..8).map(|j| f[3 * j + d]).sum();
@@ -175,20 +171,15 @@ mod tests {
 
     #[test]
     fn cooling_pulls_corner_toward_centroid() {
-        // Cooling (ΔT<0): the elastic body would contract, so the equivalent
-        // nodal force at corner (0,0,0) points toward the cube centroid —
-        // strictly positive in x, y, z. Bead along x so axes 1=x, 2=y, 3=z.
         let (coords, _, _) = unit_cube();
         let p = MechParams::default();
-        let c = stiffness(&p);
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_old = [350.0; 8];
         let t_new = [300.0; 8];
-        let f = element_thermal_load(&coords, &c, &r, &p, &t_old, &t_new);
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
         assert!(f[0] > 0.0, "F_x at node 0 = {}", f[0]);
         assert!(f[1] > 0.0, "F_y at node 0 = {}", f[1]);
         assert!(f[2] > 0.0, "F_z at node 0 = {}", f[2]);
-        // And the diagonally opposite corner (1,1,1) is node 6 → DOFs 18..21.
         assert!(f[18] < 0.0, "F_x at node 6 = {}", f[18]);
         assert!(f[19] < 0.0, "F_y at node 6 = {}", f[19]);
         assert!(f[20] < 0.0, "F_z at node 6 = {}", f[20]);
@@ -203,9 +194,6 @@ mod tests {
         let t_new = Array2::from_elem((1, 8), 300.0);
         let f = assemble_thermal_load(&nodes, &elements, &orient, &p, &t_old, &t_new);
         assert_eq!(f.len(), 24);
-        // And for the single-element case, the assembled vector equals the
-        // element vector (no scatter conflicts).
-        let c = stiffness(&p);
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_o = [350.0; 8];
         let t_n = [300.0; 8];
@@ -213,7 +201,7 @@ mod tests {
             [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
         ];
-        let fe = element_thermal_load(&coords, &c, &r, &p, &t_o, &t_n);
+        let fe = element_thermal_load(&coords, &p, &r, &t_o, &t_n);
         for i in 0..24 {
             assert!((f[i] - fe[i]).abs() < 1e-12);
         }

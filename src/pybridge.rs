@@ -5,7 +5,7 @@ use ndarray::{Array1, Array2};
 
 use crate::{mesh, conduction, convection, temperature, activation, merge, io};
 use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge};
-use crate::types::MechParams;
+use crate::types::{MechParams, PropertyTable};
 
 /// Read an Abaqus-format mesh. Returns (nodes, elements, volumes).
 #[pyfunction]
@@ -203,20 +203,28 @@ pub fn write_vtk_py(
 // --- Mechanical (residual-stress) bindings ---
 
 /// Assemble the mechanical stiffness matrix. Returns (rows, cols, vals, n_dof).
+///
+/// `mech_params`: 1-D array of 13 floats (constant properties) or 2-D array of
+/// shape (N, 14) for temperature-dependent tables (column 0 = temperature,
+/// columns 1–13 = property values at that temperature).
+///
+/// `t_ip`: (n_els, 8) IP temperatures at which to evaluate material properties.
 #[pyfunction]
 pub fn assemble_stiffness<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
     elements: PyReadonlyArray2<i64>,
     orientations: PyReadonlyArray2<f64>,
-    mech_params: PyReadonlyArray1<f64>,
+    mech_params: PyObject,
+    t_ip: PyReadonlyArray2<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let orient_arr = orientations.as_array().to_owned();
-    let p = unpack_mech_params(&mech_params)?;
+    let p = unpack_mech_params_flex(py, &mech_params)?;
+    let t_ip_arr = t_ip.as_array().to_owned();
     let triples = des_stiffness::generate_stiffness_matrices(
-        &nodes_arr, &elements_usize, &orient_arr, &p,
+        &nodes_arr, &elements_usize, &orient_arr, &p, &t_ip_arr,
     );
     sparse_to_py(py, &triples)
 }
@@ -228,14 +236,14 @@ pub fn assemble_thermal_load<'py>(
     nodes: PyReadonlyArray2<f64>,
     elements: PyReadonlyArray2<i64>,
     orientations: PyReadonlyArray2<f64>,
-    mech_params: PyReadonlyArray1<f64>,
+    mech_params: PyObject,
     t_ip_old: PyReadonlyArray2<f64>,
     t_ip_new: PyReadonlyArray2<f64>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let orient_arr = orientations.as_array().to_owned();
-    let p = unpack_mech_params(&mech_params)?;
+    let p = unpack_mech_params_flex(py, &mech_params)?;
     let t_old = t_ip_old.as_array().to_owned();
     let t_new = t_ip_new.as_array().to_owned();
     let f = des_thermal_load::assemble_thermal_load(
@@ -267,7 +275,7 @@ pub fn update_stresses<'py>(
     nodes: PyReadonlyArray2<f64>,
     elements: PyReadonlyArray2<i64>,
     orientations: PyReadonlyArray2<f64>,
-    mech_params: PyReadonlyArray1<f64>,
+    mech_params: PyObject,
     u: PyReadonlyArray1<f64>,
     t_ip_old: PyReadonlyArray2<f64>,
     t_ip_new: PyReadonlyArray2<f64>,
@@ -276,7 +284,7 @@ pub fn update_stresses<'py>(
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let orient_arr = orientations.as_array().to_owned();
-    let p = unpack_mech_params(&mech_params)?;
+    let p = unpack_mech_params_flex(py, &mech_params)?;
     let u_arr = u.as_array().to_owned();
     let t_old = t_ip_old.as_array().to_owned();
     let t_new = t_ip_new.as_array().to_owned();
@@ -342,22 +350,72 @@ pub fn write_vtk_mech_py(
 
 // --- Helpers ---
 
-/// Unpack the 13-element MechParams flat vector:
-/// `[E1,E2,E3, nu12,nu23,nu31, G12,G23,G31, alpha1,alpha2,alpha3, t_glass]`.
-fn unpack_mech_params(p: &PyReadonlyArray1<f64>) -> PyResult<MechParams> {
-    let v = p.as_array();
-    if v.len() != 13 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            format!("mech_params must have length 13, got {}", v.len()),
-        ));
+/// Unpack mech_params from Python.
+///
+/// Accepts either:
+///   - 1-D array of 13 floats (constant properties, backward compatible):
+///     `[E1,E2,E3, nu12,nu23,nu31, G12,G23,G31, alpha1,alpha2,alpha3, t_glass]`
+///   - 2-D array of shape (N, 14) for temperature-dependent tables:
+///     column 0 = temperature, columns 1–13 = properties at that temperature.
+fn unpack_mech_params_flex(py: Python<'_>, obj: &PyObject) -> PyResult<MechParams> {
+    let bound = obj.bind(py);
+
+    if let Ok(arr1d) = bound.extract::<PyReadonlyArray1<f64>>() {
+        let v = arr1d.as_array();
+        if v.len() != 13 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                format!("mech_params 1-D must have length 13, got {}", v.len()),
+            ));
+        }
+        return Ok(MechParams {
+            e: [PropertyTable::new_constant(v[0]),
+                PropertyTable::new_constant(v[1]),
+                PropertyTable::new_constant(v[2])],
+            nu: [PropertyTable::new_constant(v[3]),
+                 PropertyTable::new_constant(v[4]),
+                 PropertyTable::new_constant(v[5])],
+            g: [PropertyTable::new_constant(v[6]),
+                PropertyTable::new_constant(v[7]),
+                PropertyTable::new_constant(v[8])],
+            alpha: [PropertyTable::new_constant(v[9]),
+                    PropertyTable::new_constant(v[10]),
+                    PropertyTable::new_constant(v[11])],
+            t_glass: v[12],
+        });
     }
-    Ok(MechParams {
-        e: [v[0], v[1], v[2]],
-        nu: [v[3], v[4], v[5]],
-        g: [v[6], v[7], v[8]],
-        alpha: [v[9], v[10], v[11]],
-        t_glass: v[12],
-    })
+
+    if let Ok(arr2d) = bound.extract::<PyReadonlyArray2<f64>>() {
+        let v = arr2d.as_array();
+        let nrows = v.nrows();
+        let ncols = v.ncols();
+        if ncols != 14 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                format!("mech_params 2-D must have 14 columns (T + 13 props), got {}", ncols),
+            ));
+        }
+        if nrows < 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "mech_params table must have at least 1 row",
+            ));
+        }
+        let temps: Vec<f64> = (0..nrows).map(|i| v[[i, 0]]).collect();
+        let col = |c: usize| -> PropertyTable {
+            let vals: Vec<f64> = (0..nrows).map(|i| v[[i, c]]).collect();
+            PropertyTable::new(temps.clone(), vals)
+        };
+        let t_glass = v[[0, 13]];
+        return Ok(MechParams {
+            e: [col(1), col(2), col(3)],
+            nu: [col(4), col(5), col(6)],
+            g: [col(7), col(8), col(9)],
+            alpha: [col(10), col(11), col(12)],
+            t_glass,
+        });
+    }
+
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "mech_params must be a 1-D array (13,) or 2-D array (N, 14)",
+    ))
 }
 
 fn to_usize_array2(arr: &Array2<i64>) -> Array2<usize> {

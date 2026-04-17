@@ -4,13 +4,13 @@
 //! strain = [e11, e22, e33, 2e23, 2e31, 2e12] (engineering shears).
 //! All quantities are in SI units (Pa, K, 1/K).
 
-use crate::types::MechParams;
+use crate::types::MechParamsScalar;
 
 /// 6x6 orthotropic compliance matrix in the local (material) frame.
 ///
 /// Reciprocity nu_ji/E_j = nu_ij/E_i is enforced from the major Poisson
 /// ratios stored in `MechParams::nu`.
-pub fn compliance(p: &MechParams) -> [[f64; 6]; 6] {
+pub fn compliance(p: &MechParamsScalar) -> [[f64; 6]; 6] {
     let [e1, e2, e3] = p.e;
     let [g12, g23, g31] = p.g;
     let [nu12, nu23, nu31] = p.nu;
@@ -35,7 +35,7 @@ pub fn compliance(p: &MechParams) -> [[f64; 6]; 6] {
 ///
 /// The 3x3 normal block and the diagonal 3x3 shear block are decoupled in the
 /// orthotropic case, so we invert the normal block analytically.
-pub fn stiffness(p: &MechParams) -> [[f64; 6]; 6] {
+pub fn stiffness(p: &MechParamsScalar) -> [[f64; 6]; 6] {
     let s = compliance(p);
     let s3 = [
         [s[0][0], s[0][1], s[0][2]],
@@ -126,7 +126,7 @@ pub fn rotate_stiffness(c_local: &[[f64; 6]; 6], r: &[[f64; 3]; 3]) -> [[f64; 6]
 /// evaluated at average temperature `t_avg`. Returns zeros at or above the
 /// glass transition temperature, which is the paper's surrogate for the
 /// short-term stress-relaxation regime above Tg.
-pub fn thermal_strain_local(p: &MechParams, t_avg: f64, dt: f64) -> [f64; 6] {
+pub fn thermal_strain_local(p: &MechParamsScalar, t_avg: f64, dt: f64) -> [f64; 6] {
     if t_avg >= p.t_glass {
         [0.0; 6]
     } else {
@@ -162,15 +162,20 @@ fn invert3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::MechParams;
 
     fn assert_close(a: f64, b: f64, rel: f64, ctx: &str) {
         let scale = a.abs().max(b.abs()).max(1.0);
         assert!((a - b).abs() / scale < rel, "{}: {} vs {}", ctx, a, b);
     }
 
+    fn default_scalar() -> MechParamsScalar {
+        MechParams::default().eval_at(300.0)
+    }
+
     #[test]
     fn compliance_is_symmetric() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let s = compliance(&p);
         for i in 0..6 {
             for j in 0..6 {
@@ -181,7 +186,7 @@ mod tests {
 
     #[test]
     fn stiffness_is_inverse_of_compliance_normal_block() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let s = compliance(&p);
         let c = stiffness(&p);
         for i in 0..3 {
@@ -201,7 +206,7 @@ mod tests {
 
     #[test]
     fn stiffness_is_symmetric() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let c = stiffness(&p);
         for i in 0..6 {
             for j in 0..6 {
@@ -212,7 +217,7 @@ mod tests {
 
     #[test]
     fn identity_rotation_preserves_stiffness() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let c = stiffness(&p);
         let r_id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let c_rot = rotate_stiffness(&c, &r_id);
@@ -237,8 +242,7 @@ mod tests {
 
     #[test]
     fn rotation_90_about_z_swaps_axes_1_and_2() {
-        // Use distinct values so the swap is detectable in every entry.
-        let p = MechParams {
+        let p = MechParamsScalar {
             e: [4900.0e6, 2500.0e6, 1500.0e6],
             nu: [0.18, 0.36, 0.20],
             g: [900.0e6, 700.0e6, 500.0e6],
@@ -262,7 +266,7 @@ mod tests {
 
     #[test]
     fn thermal_strain_zero_above_tg() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let above = thermal_strain_local(&p, p.t_glass + 1.0, -10.0);
         for v in above.iter() {
             assert_eq!(*v, 0.0);
@@ -271,7 +275,7 @@ mod tests {
 
     #[test]
     fn thermal_strain_below_tg_matches_alpha_times_dt() {
-        let p = MechParams::default();
+        let p = default_scalar();
         let dt = -10.0;
         let eps = thermal_strain_local(&p, p.t_glass - 50.0, dt);
         assert_close(eps[0], p.alpha[0] * dt, 1e-15, "e11");

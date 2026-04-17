@@ -37,15 +37,47 @@ impl Default for ThermalParams {
     }
 }
 
-/// Orthotropic mechanical parameters in the local (bead-aligned) frame.
+/// A material property as a piecewise-linear function of temperature.
 ///
-/// Axes: 1 = bead deposition direction, 3 = build (global z),
-/// 2 = 3 x 1. The 2-3 plane is treated as the plane of transverse isotropy
-/// in Bhandari 2023, but the struct allows fully orthotropic input.
+/// - `temps` is sorted ascending, `vals[i]` is the property value at `temps[i]`.
+/// - Single-point table = constant property (backward compatible).
+/// - Values clamp at endpoints for temperatures outside the table range.
+#[derive(Clone, Debug)]
+pub struct PropertyTable {
+    pub temps: Vec<f64>,
+    pub vals: Vec<f64>,
+}
+
+impl PropertyTable {
+    pub fn new_constant(val: f64) -> Self {
+        Self { temps: vec![0.0], vals: vec![val] }
+    }
+
+    pub fn new(temps: Vec<f64>, vals: Vec<f64>) -> Self {
+        assert_eq!(temps.len(), vals.len(), "temps and vals must have equal length");
+        assert!(!temps.is_empty(), "property table must have at least one entry");
+        Self { temps, vals }
+    }
+
+    pub fn eval(&self, t: f64) -> f64 {
+        let n = self.temps.len();
+        if n == 1 { return self.vals[0]; }
+        if t <= self.temps[0] { return self.vals[0]; }
+        if t >= self.temps[n - 1] { return self.vals[n - 1]; }
+        let i = match self.temps.binary_search_by(|v| v.partial_cmp(&t).unwrap()) {
+            Ok(i) => return self.vals[i],
+            Err(i) => i,
+        };
+        let frac = (t - self.temps[i - 1]) / (self.temps[i] - self.temps[i - 1]);
+        self.vals[i - 1] + frac * (self.vals[i] - self.vals[i - 1])
+    }
+}
+
+/// Material properties evaluated at a single temperature point.
 ///
-/// Poisson ratios are major: `nu[0] = nu12`, `nu[1] = nu23`, `nu[2] = nu31`.
-/// Shear moduli ordering matches: `g[0] = G12`, `g[1] = G23`, `g[2] = G31`.
-pub struct MechParams {
+/// This is what `compliance()` / `stiffness()` / `thermal_strain_local()` receive.
+/// Created by `MechParams::eval_at(T)`.
+pub struct MechParamsScalar {
     pub e: [f64; 3],
     pub nu: [f64; 3],
     pub g: [f64; 3],
@@ -53,14 +85,52 @@ pub struct MechParams {
     pub t_glass: f64,
 }
 
+/// Orthotropic mechanical parameters in the local (bead-aligned) frame,
+/// with temperature-dependent properties.
+///
+/// Axes: 1 = bead deposition direction, 3 = build (global z),
+/// 2 = 3 x 1. The 2-3 plane is treated as the plane of transverse isotropy
+/// in Bhandari 2023, but the struct allows fully orthotropic input.
+///
+/// Poisson ratios are major: `nu[0] = nu12`, `nu[1] = nu23`, `nu[2] = nu31`.
+/// Shear moduli ordering matches: `g[0] = G12`, `g[1] = G23`, `g[2] = G31`.
+#[derive(Clone, Debug)]
+pub struct MechParams {
+    pub e: [PropertyTable; 3],
+    pub nu: [PropertyTable; 3],
+    pub g: [PropertyTable; 3],
+    pub alpha: [PropertyTable; 3],
+    pub t_glass: f64,
+}
+
+impl MechParams {
+    pub fn eval_at(&self, t: f64) -> MechParamsScalar {
+        MechParamsScalar {
+            e: [self.e[0].eval(t), self.e[1].eval(t), self.e[2].eval(t)],
+            nu: [self.nu[0].eval(t), self.nu[1].eval(t), self.nu[2].eval(t)],
+            g: [self.g[0].eval(t), self.g[1].eval(t), self.g[2].eval(t)],
+            alpha: [self.alpha[0].eval(t), self.alpha[1].eval(t), self.alpha[2].eval(t)],
+            t_glass: self.t_glass,
+        }
+    }
+}
+
 impl Default for MechParams {
     /// CF-ABS values from Bhandari & Lopez-Anido 2023 (Tables IV and text).
     fn default() -> Self {
         Self {
-            e: [4900.0e6, 2500.0e6, 2500.0e6],
-            nu: [0.18, 0.36, 0.36],
-            g: [900.0e6, 900.0e6, 900.0e6],
-            alpha: [25.0e-6, 40.0e-6, 80.0e-6],
+            e: [PropertyTable::new_constant(4900.0e6),
+                PropertyTable::new_constant(2500.0e6),
+                PropertyTable::new_constant(2500.0e6)],
+            nu: [PropertyTable::new_constant(0.18),
+                 PropertyTable::new_constant(0.36),
+                 PropertyTable::new_constant(0.36)],
+            g: [PropertyTable::new_constant(900.0e6),
+                PropertyTable::new_constant(900.0e6),
+                PropertyTable::new_constant(900.0e6)],
+            alpha: [PropertyTable::new_constant(25.0e-6),
+                    PropertyTable::new_constant(40.0e-6),
+                    PropertyTable::new_constant(80.0e-6)],
             t_glass: 373.0,
         }
     }
@@ -84,3 +154,57 @@ pub const HEX8_FACES: [[usize; 4]; 6] = [
     [0, 3, 2, 1],
     [4, 5, 6, 7],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_table_constant() {
+        let t = PropertyTable::new_constant(42.0);
+        assert_eq!(t.eval(0.0), 42.0);
+        assert_eq!(t.eval(1000.0), 42.0);
+        assert_eq!(t.eval(-100.0), 42.0);
+    }
+
+    #[test]
+    fn property_table_linear_interpolation() {
+        let t = PropertyTable::new(vec![100.0, 200.0, 400.0], vec![10.0, 20.0, 60.0]);
+        assert_eq!(t.eval(100.0), 10.0);
+        assert_eq!(t.eval(200.0), 20.0);
+        assert_eq!(t.eval(400.0), 60.0);
+        assert!((t.eval(150.0) - 15.0).abs() < 1e-12);
+        assert!((t.eval(300.0) - 40.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn property_table_clamps_at_endpoints() {
+        let t = PropertyTable::new(vec![200.0, 400.0], vec![10.0, 30.0]);
+        assert_eq!(t.eval(100.0), 10.0);
+        assert_eq!(t.eval(500.0), 30.0);
+    }
+
+    #[test]
+    fn mech_params_default_eval_matches_constants() {
+        let p = MechParams::default();
+        let s = p.eval_at(300.0);
+        assert_eq!(s.e[0], 4900.0e6);
+        assert_eq!(s.e[1], 2500.0e6);
+        assert_eq!(s.alpha[2], 80.0e-6);
+        assert_eq!(s.t_glass, 373.0);
+    }
+
+    #[test]
+    fn mech_params_temperature_dependent() {
+        let p = MechParams {
+            e: [PropertyTable::new(vec![300.0, 400.0], vec![5000.0e6, 4000.0e6]),
+                PropertyTable::new(vec![300.0, 400.0], vec![2500.0e6, 500.0e6]),
+                PropertyTable::new_constant(2500.0e6)],
+            ..MechParams::default()
+        };
+        let s = p.eval_at(350.0);
+        assert!((s.e[0] - 4500.0e6).abs() < 1e-3);
+        assert!((s.e[1] - 1500.0e6).abs() < 1e-3);
+        assert_eq!(s.e[2], 2500.0e6);
+    }
+}
