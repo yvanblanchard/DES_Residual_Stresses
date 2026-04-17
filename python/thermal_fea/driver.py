@@ -13,7 +13,7 @@ import argparse
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.sparse import coo_matrix
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import spsolve, cg
 
 import thermal_fea as fea
 
@@ -56,7 +56,12 @@ def mech_solve(reduced_nodes, reduced_elements, reduced_orientations,
     u = np.zeros(ndof)
     if free_dofs.size > 0:
         Kff = Ku[free_dofs, :][:, free_dofs]
-        u[free_dofs] = spsolve(Kff, F[free_dofs])
+        if free_dofs.size < 30000:
+            u[free_dofs] = spsolve(Kff, F[free_dofs])
+        else:
+            u[free_dofs], info = cg(Kff, F[free_dofs], atol=1e-10)
+            if info != 0:
+                raise RuntimeError(f"CG solver did not converge (info={info})")
 
     sigma_ip_new = fea.update_stresses(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,

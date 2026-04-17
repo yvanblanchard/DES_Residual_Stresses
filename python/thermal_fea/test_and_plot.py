@@ -4,18 +4,10 @@ Test script for the thermal_fea Rust library + Python wrapper.
 Tests each Rust-exposed function individually, then runs a short thermal
 simulation and visualises the result with pyvista (3D interactive plot).
 
-Usage:
-    # With real mesh files (from the MATLAB project):
-    python -m thermal_fea.test_and_plot \
-        --nodes  ../fea_res_stress_matlab/input_files/input_nodes.txt \
-        --elements ../fea_res_stress_matlab/input_files/input_elements.txt \
-        --toolpath ../fea_res_stress_matlab/input_files/box_event_series.txt
-
-    # Without mesh files (uses a small synthetic hex mesh):
-    python -m thermal_fea.test_and_plot
+Configure the variables in the "User settings" section of main() to choose
+which tests to run and whether to plot results.
 """
 
-import argparse
 import time
 import os
 import thermal_fea as fea
@@ -59,6 +51,77 @@ def _make_hex_box(nx=4, ny=4, nz=4, dx=0.02, dy=0.02, dz=0.005):
                 n7 = n4 + nnx
                 elements[eidx] = [n0, n1, n2, n3, n4, n5, n6, n7]
                 eidx += 1
+
+    return nodes, elements
+
+
+def _make_hollow_cube(
+    outer=0.5, wall=0.04, height=0.5,
+    dx=0.02, dy=0.02, dz=0.005,
+):
+    """Create a hollow-cube (box with 4 walls, open top, no floor) hex8 mesh.
+
+    Geometry matches Bhandari & Lopez-Anido ASC 2023 (Figure 1):
+      - outer footprint : 0.5 m x 0.5 m
+      - height          : 0.5 m  (100 layers of 5 mm)
+      - wall thickness  : 0.04 m (2 beads of 20 mm)
+      - element size    : dx=dy=0.02 m, dz=0.005 m
+
+    Returns (nodes, elements) with the same conventions as _make_hex_box.
+    """
+    nx = int(round(outer / dx))       # 25
+    ny = int(round(outer / dy))       # 25
+    nz = int(round(height / dz))      # 100
+    wall_els = int(round(wall / dx))  # 2
+
+    nnx, nny, nnz = nx + 1, ny + 1, nz + 1
+
+    # --- Node grid (vectorised) ---
+    ix_arr = np.arange(nnx)
+    iy_arr = np.arange(nny)
+    iz_arr = np.arange(nnz)
+    gx, gy, gz = np.meshgrid(ix_arr, iy_arr, iz_arr, indexing='ij')
+    nodes = np.column_stack([
+        gx.ravel() * dx,
+        gy.ravel() * dy,
+        gz.ravel() * dz,
+    ])
+
+    # --- Element connectivity for *all* hex cells (vectorised) ---
+    eix = np.arange(nx)
+    eiy = np.arange(ny)
+    eiz = np.arange(nz)
+    gix, giy, giz = np.meshgrid(eix, eiy, eiz, indexing='ij')
+    gix = gix.ravel()
+    giy = giy.ravel()
+    giz = giz.ravel()
+
+    # Wall mask: element is on any of the four walls
+    in_x_wall = (gix < wall_els) | (gix >= nx - wall_els)
+    in_y_wall = (giy < wall_els) | (giy >= ny - wall_els)
+    wall_mask = in_x_wall | in_y_wall
+
+    gix = gix[wall_mask]
+    giy = giy[wall_mask]
+    giz = giz[wall_mask]
+
+    # Node index for (ix, iy, iz) in the full grid: iz*nny*nnx + iy*nnx + ix
+    n0 = giz * (nny * nnx) + giy * nnx + gix
+    n1 = n0 + 1
+    n2 = n0 + nnx + 1
+    n3 = n0 + nnx
+    n4 = n0 + (nny * nnx)
+    n5 = n4 + 1
+    n6 = n4 + nnx + 1
+    n7 = n4 + nnx
+    elements = np.column_stack([n0, n1, n2, n3, n4, n5, n6, n7]).astype(np.int64)
+
+    # --- Compact: remove unused nodes, renumber ---
+    used = np.unique(elements.ravel())
+    new_id = np.full(nodes.shape[0], -1, dtype=np.int64)
+    new_id[used] = np.arange(len(used), dtype=np.int64)
+    nodes = nodes[used]
+    elements = new_id[elements]
 
     return nodes, elements
 
@@ -394,6 +457,153 @@ def plot_pinned_cube_pyvista(nodes, elements, u_nodal, sigma_ip,
     pl.show()
 
 
+def test_hollow_cube_cooling(nz=100, delta_t=50.0):
+    """Residual-stress test on a hollow cube (Bhandari 2023 geometry).
+
+    Builds the 0.5 m x 0.5 m box with 0.04 m thick walls from the paper.
+    A uniform cool-down of `delta_t` K below T_glass is applied, with z=0
+    nodes fully clamped.
+
+    The `nz` parameter controls the number of layers (default 100 = full
+    0.5 m height from the paper).  Use a smaller value for faster testing.
+
+    Process parameters (from Bhandari & Lopez-Anido ASC 2023, Table I):
+      Bead width      : 20 mm
+      Bead thickness  : 5  mm
+      T_extrusion     : 513 K
+      T_ambient       : 298 K
+
+    Material — thermal (Table II):
+      density         : 1100 kg/m^3
+      k               : 0.200 W/(m·K)
+      cp              : 1200 J/(kg·K)
+      T_glass         : 373 K
+
+    Material — mechanical (Table IV):
+      E1=4900, E2=E3=2500 MPa;  G12=G23=G31=900 MPa
+      nu12=0.18, nu23=nu31=0.36
+      alpha1=25e-6, alpha2=40e-6, alpha3=80e-6 /K
+
+    Returns (nodes, elements, u_nodal, sigma_ip).
+    """
+    from thermal_fea.driver import mech_solve
+
+    dx, dy, dz = 0.02, 0.02, 0.005
+    outer = 0.5
+    wall = 0.04
+    height = nz * dz
+
+    _header(f"HOLLOW-CUBE COOLING (Bhandari 2023, {nz} layers, dT=-{delta_t} K)")
+
+    nodes, elements = _make_hollow_cube(
+        outer=outer, wall=wall, height=height, dx=dx, dy=dy, dz=dz,
+    )
+
+    n_els = elements.shape[0]
+    print(f"  mesh: {nodes.shape[0]} nodes, {n_els} elements")
+    print(f"  box : {outer}m x {outer}m x {height}m, wall={wall}m")
+
+    # Bead direction: layer-wise toolpath going around the perimeter.
+    # Approximate by using the element centroid's orientation along the
+    # wall — but for a uniform cool-down the orientation mainly matters
+    # for the anisotropic CTE split.  Use +x as a default.
+    orientations = np.tile(np.array([[1.0, 0.0, 0.0]]), (n_els, 1))
+
+    t_start = 350.0  # below T_glass so CTE is active
+    t_ip_old = np.full((n_els, 8), t_start)
+    t_ip_new = np.full((n_els, 8), t_start - delta_t)
+    sigma_ip = np.zeros((n_els, 8, 6))
+
+    t0 = time.perf_counter()
+    u, sigma_ip = mech_solve(
+        nodes, elements, orientations, fea.DEFAULT_MECH_PARAMS,
+        t_ip_old, t_ip_new, sigma_ip,
+    )
+    dt = time.perf_counter() - t0
+
+    u_nodal = u.reshape(-1, 3)
+    z0_mask = np.abs(nodes[:, 2]) < 1e-9
+    z0_disp_max = float(np.abs(u_nodal[z0_mask]).max()) if z0_mask.any() else 0.0
+    u_mag = np.linalg.norm(u_nodal, axis=1)
+
+    sxx = sigma_ip[:, :, 0]
+    syy = sigma_ip[:, :, 1]
+    szz = sigma_ip[:, :, 2]
+    print(f"  elapsed       : {dt:.3f} s")
+    print(f"  |u|_max       : {u_mag.max() * 1e6:.2f} um")
+    print(f"  z=0 |u|_max   : {z0_disp_max * 1e9:.3e} nm  (should be ~0)")
+    print(f"  sxx range     : {sxx.min()/1e6:+.3f} .. {sxx.max()/1e6:+.3f} MPa")
+    print(f"  syy range     : {syy.min()/1e6:+.3f} .. {syy.max()/1e6:+.3f} MPa")
+    print(f"  szz range     : {szz.min()/1e6:+.3f} .. {szz.max()/1e6:+.3f} MPa")
+
+    # Sanity checks
+    assert z0_disp_max < 1e-12, f"z=0 nodes moved: {z0_disp_max}"
+    assert abs(sxx).max() > abs(szz).max(), "Expected in-plane stress > sigma_zz"
+    print("  PASSED")
+
+    return nodes, elements, u_nodal, sigma_ip
+
+
+def plot_hollow_cube_pyvista(nodes, elements, u_nodal, sigma_ip,
+                             warp_factor=None, component=0):
+    """Two-panel pyvista view for the hollow-cube test case."""
+    import pyvista as pv
+
+    _header("PYVISTA: hollow-cube (Bhandari 2023) residual stresses")
+
+    n_els = elements.shape[0]
+    cells = np.hstack([
+        np.full((n_els, 1), 8, dtype=np.int64), elements
+    ]).ravel()
+    cell_types = np.full(n_els, 12, dtype=np.uint8)
+
+    grid = pv.UnstructuredGrid(cells, cell_types, nodes)
+
+    comp_names = ["sxx", "syy", "szz", "syz", "szx", "sxy"]
+    sigma_cell = sigma_ip.mean(axis=1) / 1e6
+    grid.cell_data["sigma_xx [MPa]"] = sigma_cell[:, 0]
+    grid.cell_data["sigma_yy [MPa]"] = sigma_cell[:, 1]
+    grid.cell_data["sigma_zz [MPa]"] = sigma_cell[:, 2]
+
+    grid.point_data["Displacement"] = u_nodal
+    grid.point_data["|u| [um]"] = np.linalg.norm(u_nodal, axis=1) * 1e6
+
+    if warp_factor is None:
+        diag = float(np.linalg.norm(nodes.max(axis=0) - nodes.min(axis=0)))
+        u_max = float(np.linalg.norm(u_nodal, axis=1).max())
+        warp_factor = 0.1 * diag / u_max if u_max > 0 else 1.0
+    print(f"  warp factor  : {warp_factor:.1f}x")
+
+    warped = grid.warp_by_vector("Displacement", factor=warp_factor)
+    warped.set_active_scalars(f"sigma_{comp_names[component][1:]} [MPa]")
+
+    pl = pv.Plotter(shape=(1, 2),
+                     title="Hollow-cube (Bhandari 2023) — residual stresses")
+
+    pl.subplot(0, 0)
+    pl.add_text("Undeformed mesh\n(coloured by |u|)", font_size=10)
+    pl.add_mesh(
+        grid.copy(), scalars="|u| [um]", cmap="viridis",
+        show_edges=True, edge_color="black", line_width=0.5,
+        scalar_bar_args={"title": "|u| [um]"},
+    )
+
+    pl.subplot(0, 1)
+    pl.add_text(
+        f"Warped mesh ({warp_factor:.0f}x)\nsigma_{comp_names[component][1:]} [MPa]",
+        font_size=10,
+    )
+    pl.add_mesh(
+        warped,
+        scalars=f"sigma_{comp_names[component][1:]} [MPa]",
+        cmap="coolwarm", show_edges=True, edge_color="grey", line_width=0.5,
+        scalar_bar_args={"title": f"sigma_{comp_names[component][1:]} [MPa]"},
+    )
+
+    pl.link_views()
+    pl.show()
+
+
 def test_vtk_output(nodes, elements, nodal_temps):
     import thermal_fea as fea
 
@@ -579,20 +789,32 @@ def plot_results_pyvista(nodes, elements, temp_snapshots):
 # ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Test thermal_fea Rust library and plot results with pyvista"
-    )
-    parser.add_argument("--nodes", default=None, help="Abaqus node file")
-    parser.add_argument("--elements", default=None, help="Abaqus element file")
-    parser.add_argument("--toolpath", default=None, help="Toolpath event series file")
-    parser.add_argument("--no-plot", action="store_true", help="Skip 3D plotting")
-    parser.add_argument("--mech-only", action="store_true",
-                        help="Run only the pinned-cube residual-stress test + pyvista")
-    args = parser.parse_args()
+    # -----------------------------------------------------------------------
+    # User settings — edit these variables to control what runs
+    # -----------------------------------------------------------------------
+    node_file = None          # path to Abaqus node file (None = synthetic)
+    elem_file = None          # path to Abaqus element file (None = synthetic)
+    toolpath_file = None      # path to toolpath event series file
+    no_plot = False           # True to skip all pyvista 3D plots
+    mech_only = False         # True to run only the pinned-cube test
+    hollow_cube_only = True  # True to run only the hollow-cube test
+    hollow_cube_nz = 100      # number of layers (100 = full 0.5 m cube)
+    # -----------------------------------------------------------------------
 
-    if args.mech_only:
+    if hollow_cube_only:
+        hc_n, hc_e, hc_u, hc_s = test_hollow_cube_cooling(nz=hollow_cube_nz)
+        if not no_plot:
+            try:
+                import pyvista  # noqa: F401
+            except ImportError:
+                print("\npyvista not installed. Install with:  pip install pyvista")
+                return
+            plot_hollow_cube_pyvista(hc_n, hc_e, hc_u, hc_s)
+        return
+
+    if mech_only:
         m_nodes, m_els, m_u, m_sig = test_pinned_cube_cooling()
-        if not args.no_plot:
+        if not no_plot:
             try:
                 import pyvista  # noqa: F401
             except ImportError:
@@ -601,13 +823,11 @@ def main():
             plot_pinned_cube_pyvista(m_nodes, m_els, m_u, m_sig)
         return
 
-    use_real = args.nodes and args.elements
+    use_real = node_file and elem_file
     tmp_dir = None
 
     if use_real:
-        node_file = args.nodes
-        elem_file = args.elements
-        toolpath_file = args.toolpath
+        pass  # node_file, elem_file, toolpath_file already set above
     else:
         # Generate synthetic data and write temp Abaqus files
         import tempfile
@@ -639,9 +859,12 @@ def main():
     # ---- Pinned-cube residual-stress test ----
     m_nodes, m_els, m_u, m_sig = test_pinned_cube_cooling()
 
+    # ---- Hollow-cube (Bhandari 2023) residual-stress test ----
+    hc_n, hc_e, hc_u, hc_s = test_hollow_cube_cooling(nz=hollow_cube_nz)
+
     _header("ALL TESTS PASSED")
 
-    if not args.no_plot:
+    if not no_plot:
         try:
             import pyvista  # noqa: F401
         except ImportError:
@@ -650,6 +873,7 @@ def main():
             return
         plot_results_pyvista(nodes, elements, snapshots)
         plot_pinned_cube_pyvista(m_nodes, m_els, m_u, m_sig)
+        plot_hollow_cube_pyvista(hc_n, hc_e, hc_u, hc_s)
 
     # Cleanup synthetic temp files
     if tmp_dir:
