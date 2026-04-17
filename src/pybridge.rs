@@ -1,9 +1,11 @@
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, IntoPyArray};
+use numpy::{PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, IntoPyArray};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use ndarray::{Array1, Array2};
 
 use crate::{mesh, conduction, convection, temperature, activation, merge, io};
+use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge};
+use crate::types::MechParams;
 
 /// Read an Abaqus-format mesh. Returns (nodes, elements, volumes).
 #[pyfunction]
@@ -198,7 +200,165 @@ pub fn write_vtk_py(
     Ok(())
 }
 
+// --- Mechanical (residual-stress) bindings ---
+
+/// Assemble the mechanical stiffness matrix. Returns (rows, cols, vals, n_dof).
+#[pyfunction]
+pub fn assemble_stiffness<'py>(
+    py: Python<'py>,
+    nodes: PyReadonlyArray2<f64>,
+    elements: PyReadonlyArray2<i64>,
+    orientations: PyReadonlyArray2<f64>,
+    mech_params: PyReadonlyArray1<f64>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let nodes_arr = nodes.as_array().to_owned();
+    let elements_usize = to_usize_array2(&elements.as_array().to_owned());
+    let orient_arr = orientations.as_array().to_owned();
+    let p = unpack_mech_params(&mech_params)?;
+    let triples = des_stiffness::generate_stiffness_matrices(
+        &nodes_arr, &elements_usize, &orient_arr, &p,
+    );
+    sparse_to_py(py, &triples)
+}
+
+/// Assemble the global thermal load vector (length 3N).
+#[pyfunction]
+pub fn assemble_thermal_load<'py>(
+    py: Python<'py>,
+    nodes: PyReadonlyArray2<f64>,
+    elements: PyReadonlyArray2<i64>,
+    orientations: PyReadonlyArray2<f64>,
+    mech_params: PyReadonlyArray1<f64>,
+    t_ip_old: PyReadonlyArray2<f64>,
+    t_ip_new: PyReadonlyArray2<f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let nodes_arr = nodes.as_array().to_owned();
+    let elements_usize = to_usize_array2(&elements.as_array().to_owned());
+    let orient_arr = orientations.as_array().to_owned();
+    let p = unpack_mech_params(&mech_params)?;
+    let t_old = t_ip_old.as_array().to_owned();
+    let t_new = t_ip_new.as_array().to_owned();
+    let f = des_thermal_load::assemble_thermal_load(
+        &nodes_arr, &elements_usize, &orient_arr, &p, &t_old, &t_new,
+    );
+    Ok(f.into_pyarray(py))
+}
+
+/// Assemble the global residual-stress load vector (length 3N).
+#[pyfunction]
+pub fn assemble_residual_load<'py>(
+    py: Python<'py>,
+    nodes: PyReadonlyArray2<f64>,
+    elements: PyReadonlyArray2<i64>,
+    sigma_ip: PyReadonlyArray3<f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let nodes_arr = nodes.as_array().to_owned();
+    let elements_usize = to_usize_array2(&elements.as_array().to_owned());
+    let sigma = sigma_ip.as_array().to_owned();
+    let f = des_residual_load::assemble_residual_load(&nodes_arr, &elements_usize, &sigma);
+    Ok(f.into_pyarray(py))
+}
+
+/// Update IP stresses given the nodal displacement increment. Returns the new
+/// (n_els, 8, 6) σ array (input is not mutated).
+#[pyfunction]
+pub fn update_stresses<'py>(
+    py: Python<'py>,
+    nodes: PyReadonlyArray2<f64>,
+    elements: PyReadonlyArray2<i64>,
+    orientations: PyReadonlyArray2<f64>,
+    mech_params: PyReadonlyArray1<f64>,
+    u: PyReadonlyArray1<f64>,
+    t_ip_old: PyReadonlyArray2<f64>,
+    t_ip_new: PyReadonlyArray2<f64>,
+    sigma_ip: PyReadonlyArray3<f64>,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let nodes_arr = nodes.as_array().to_owned();
+    let elements_usize = to_usize_array2(&elements.as_array().to_owned());
+    let orient_arr = orientations.as_array().to_owned();
+    let p = unpack_mech_params(&mech_params)?;
+    let u_arr = u.as_array().to_owned();
+    let t_old = t_ip_old.as_array().to_owned();
+    let t_new = t_ip_new.as_array().to_owned();
+    let mut sigma = sigma_ip.as_array().to_owned();
+    des_stress::update_stresses(
+        &nodes_arr, &elements_usize, &orient_arr, &p,
+        &u_arr, &t_old, &t_new, &mut sigma,
+    );
+    Ok(sigma.into_pyarray(py))
+}
+
+/// Project per-IP stress and orientations through a layer merge.
+/// Returns (sigma_ip_new, orientations_new) on the post-merge mesh.
+#[pyfunction]
+pub fn merge_mech_state_py<'py>(
+    py: Python<'py>,
+    old_nodes: PyReadonlyArray2<f64>,
+    old_elements: PyReadonlyArray2<i64>,
+    layer_ids: PyReadonlyArray1<i64>,
+    l1: usize,
+    l2: usize,
+    sigma_ip_old: PyReadonlyArray3<f64>,
+    orientations_old: PyReadonlyArray2<f64>,
+    new_nodes: PyReadonlyArray2<f64>,
+    new_elements: PyReadonlyArray2<i64>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let old_nodes_arr = old_nodes.as_array().to_owned();
+    let old_elements_usize = to_usize_array2(&old_elements.as_array().to_owned());
+    let layers: Vec<usize> = layer_ids.as_array().iter().map(|&x| x as usize).collect();
+    let sigma_old = sigma_ip_old.as_array().to_owned();
+    let orient_old = orientations_old.as_array().to_owned();
+    let new_nodes_arr = new_nodes.as_array().to_owned();
+    let new_elements_usize = to_usize_array2(&new_elements.as_array().to_owned());
+
+    let res = des_mech_merge::merge_mech_state(
+        &old_nodes_arr, &old_elements_usize, &layers, l1, l2,
+        &sigma_old, &orient_old,
+        &new_nodes_arr, &new_elements_usize,
+    );
+    Ok(PyTuple::new(py, &[
+        res.sigma_ip.into_pyarray(py).into_any(),
+        res.orientations.into_pyarray(py).into_any(),
+    ])?)
+}
+
+/// Write a mechanical-state VTK (nodal displacement + per-element σ tensor).
+#[pyfunction]
+pub fn write_vtk_mech_py(
+    filename: &str,
+    step_no: usize,
+    nodes: PyReadonlyArray2<f64>,
+    elements: PyReadonlyArray2<i64>,
+    nodal_disp: PyReadonlyArray1<f64>,
+    sigma_ip: PyReadonlyArray3<f64>,
+) -> PyResult<()> {
+    let nodes_arr = nodes.as_array().to_owned();
+    let elements_usize = to_usize_array2(&elements.as_array().to_owned());
+    let disp = nodal_disp.as_array().to_owned();
+    let sigma = sigma_ip.as_array().to_owned();
+    io::write_vtk_mech(filename, step_no, &nodes_arr, &elements_usize, &disp, &sigma);
+    Ok(())
+}
+
 // --- Helpers ---
+
+/// Unpack the 13-element MechParams flat vector:
+/// `[E1,E2,E3, nu12,nu23,nu31, G12,G23,G31, alpha1,alpha2,alpha3, t_glass]`.
+fn unpack_mech_params(p: &PyReadonlyArray1<f64>) -> PyResult<MechParams> {
+    let v = p.as_array();
+    if v.len() != 13 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            format!("mech_params must have length 13, got {}", v.len()),
+        ));
+    }
+    Ok(MechParams {
+        e: [v[0], v[1], v[2]],
+        nu: [v[3], v[4], v[5]],
+        g: [v[6], v[7], v[8]],
+        alpha: [v[9], v[10], v[11]],
+        t_glass: v[12],
+    })
+}
 
 fn to_usize_array2(arr: &Array2<i64>) -> Array2<usize> {
     let mut out = Array2::<usize>::zeros((arr.nrows(), arr.ncols()));

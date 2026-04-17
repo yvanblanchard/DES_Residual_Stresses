@@ -13,6 +13,7 @@ import argparse
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import spsolve
 
 import thermal_fea as fea
 
@@ -21,6 +22,46 @@ def build_sparse(triples_tuple):
     """Convert (rows, cols, vals, n) tuple to scipy CSR matrix."""
     rows, cols, vals, n = triples_tuple
     return coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
+
+
+def mech_solve(reduced_nodes, reduced_elements, reduced_orientations,
+               mech_params, t_ip_old, t_ip_new, sigma_ip, z_tol=1e-9):
+    """One implicit residual-stress step on the active mesh.
+
+    BCs: all 3 DOFs pinned at every node with z ≈ 0 (build plate).
+    Returns (u_full, sigma_ip_new).
+    """
+    n_nodes = reduced_nodes.shape[0]
+    ndof = 3 * n_nodes
+
+    Ku = build_sparse(fea.assemble_stiffness(
+        reduced_nodes, reduced_elements, reduced_orientations, mech_params,
+    ))
+    F_th = fea.assemble_thermal_load(
+        reduced_nodes, reduced_elements, reduced_orientations, mech_params,
+        t_ip_old, t_ip_new,
+    )
+    F_sg = fea.assemble_residual_load(reduced_nodes, reduced_elements, sigma_ip)
+    F = F_th + F_sg
+
+    pinned_nodes = np.where(np.abs(reduced_nodes[:, 2]) < z_tol)[0]
+    fixed_dofs = np.concatenate([3 * pinned_nodes,
+                                 3 * pinned_nodes + 1,
+                                 3 * pinned_nodes + 2])
+    free_mask = np.ones(ndof, dtype=bool)
+    free_mask[fixed_dofs] = False
+    free_dofs = np.where(free_mask)[0]
+
+    u = np.zeros(ndof)
+    if free_dofs.size > 0:
+        Kff = Ku[free_dofs, :][:, free_dofs]
+        u[free_dofs] = spsolve(Kff, F[free_dofs])
+
+    sigma_ip_new = fea.update_stresses(
+        reduced_nodes, reduced_elements, reduced_orientations, mech_params,
+        u, t_ip_old, t_ip_new, sigma_ip,
+    )
+    return u, sigma_ip_new
 
 
 def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
@@ -60,6 +101,11 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
     element_temperatures = np.zeros((0, 8))
     layernos = np.zeros(0, dtype=np.int64)
 
+    # Mechanical state (parallel rows to reduced_elements)
+    reduced_orientations = np.zeros((0, 3))
+    sigma_ip = np.zeros((0, 8, 6))
+    mech_params = fea.DEFAULT_MECH_PARAMS
+
     initial_time = act_times[0]
     previous_activation_loc = 0
     previous_merged_layer = 1
@@ -77,10 +123,22 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
         if current_layer - previous_merged_layer > 4:
             numels_before = reduced_elements.shape[0]
             previous_merged_layer += 1
+
+            # Snapshot pre-merge mesh for mech-state projection
+            old_nodes_pm = reduced_nodes
+            old_elements_pm = reduced_elements
+            old_layers_pm = layernos
+
             reduced_nodes, reduced_elements, layernos, element_temperatures = fea.merge_layers(
                 reduced_nodes, reduced_elements,
                 previous_merged_layer, previous_merged_layer + 1,
                 layernos, element_temperatures, density, cp
+            )
+            sigma_ip, reduced_orientations = fea.merge_mech_state(
+                old_nodes_pm, old_elements_pm, old_layers_pm,
+                previous_merged_layer, previous_merged_layer + 1,
+                sigma_ip, reduced_orientations,
+                reduced_nodes, reduced_elements,
             )
             numels_after = reduced_elements.shape[0]
             layers_combined += 1
@@ -101,6 +159,14 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
         new_temp_row = np.full((1, 8), t_extrusion)
         element_temperatures = np.vstack([element_temperatures, new_temp_row]) if element_temperatures.size > 0 else new_temp_row
         layernos = np.append(layernos, current_layer)
+
+        # Append mechanical state for the freshly-deposited element. Orientation
+        # is the bead direction frozen at deposition; σ starts at zero.
+        new_orient = orientations[current_element].reshape(1, 3)
+        reduced_orientations = (np.vstack([reduced_orientations, new_orient])
+                                if reduced_orientations.size > 0 else new_orient)
+        sigma_ip = (np.concatenate([sigma_ip, np.zeros((1, 8, 6))], axis=0)
+                    if sigma_ip.size > 0 else np.zeros((1, 8, 6)))
 
         # --- Thermal solve interval ---
         if (current_time - initial_time) > thermal_analysis_time:
@@ -123,6 +189,12 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
             reduced_nodes, inverse = _unique_rows_tol(combined_coords)
             total_el_count = (existing_coords.shape[0] // 8 if existing_coords.size > 0 else 0) + new_el_raw.shape[0]
             reduced_elements = inverse.reshape(-1, 8)
+
+            # Keep parallel mech arrays aligned with the remeshed elements,
+            # mirroring the element_temperatures[:N] slicing below.
+            n_act = reduced_elements.shape[0]
+            sigma_ip = sigma_ip[:n_act]
+            reduced_orientations = reduced_orientations[:n_act]
 
             # Assemble global matrices
             kg_sparse = build_sparse(fea.assemble_conduction(reduced_nodes, reduced_elements, k))
@@ -148,15 +220,29 @@ def run(nodes_file, elements_file, toolpath_file, output_prefix, scale=0.001):
             sol = solve_ivp(rhs, [initial_time, current_time], old_nodal_temps,
                             method='RK23', rtol=1e-3, atol=1e-6)
 
+            # Snapshot pre-solve IP temperatures for the mechanical step.
+            t_ip_old = element_temperatures[:reduced_elements.shape[0]].copy()
+
             # Interpolate back to integration points
             new_nodal = sol.y[:, -1]
             element_temperatures = fea.interpolate_to_integration_pts(reduced_elements, new_nodal)
+            t_ip_new = element_temperatures
+
+            # --- Mechanical step (sequentially coupled, implicit) ---
+            u_mech, sigma_ip = mech_solve(
+                reduced_nodes, reduced_elements, reduced_orientations,
+                mech_params, t_ip_old, t_ip_new, sigma_ip,
+            )
 
             # Write output
             step_no = int(round(current_time * 10))
             fea.write_vtk(output_prefix, step_no, reduced_nodes, reduced_elements, old_nodal_temps)
+            fea.write_vtk_mech(output_prefix + "mech_", step_no,
+                               reduced_nodes, reduced_elements, u_mech, sigma_ip)
             step_count += 1
-            print(f"  Step {step_count}: {i+1}/{n_activated} elements deposited, t={current_time:.1f}s")
+            sigma_xx_max = float(np.max(np.abs(sigma_ip[:, :, 0]))) if sigma_ip.size > 0 else 0.0
+            print(f"  Step {step_count}: {i+1}/{n_activated} elements deposited, "
+                  f"t={current_time:.1f}s, |sxx|_max={sigma_xx_max/1e6:.2f} MPa")
 
             initial_time = current_time
             previous_activation_loc = i

@@ -259,6 +259,141 @@ def test_merge(nodes, elements, layers):
     print("  PASSED")
 
 
+# ---------------------------------------------------------------------------
+# Pinned-cube cooling — residual-stress validation
+# ---------------------------------------------------------------------------
+
+def test_pinned_cube_cooling(nx=4, ny=4, nz=4, dx=0.005, dy=0.005, dz=0.005,
+                             t_start=350.0, delta_t=50.0):
+    """One implicit mech step on a small hex cube with z=0 nodes pinned.
+
+    Initial IP temp is below Tg=373 K so the CTE is active. The cube cools by
+    `delta_t` with the build-plate face fully clamped — the contraction is
+    resisted at z=0 only, producing the in-plane residual stress reported in
+    Bhandari 2023.
+
+    Returns (nodes, elements, u, sigma_ip).
+    """
+    from thermal_fea.driver import mech_solve
+
+    _header(f"PINNED-CUBE COOLING ({nx}x{ny}x{nz}, dT=-{delta_t} K)")
+
+    nodes, elements = _make_hex_box(nx=nx, ny=ny, nz=nz, dx=dx, dy=dy, dz=dz)
+    n_els = elements.shape[0]
+
+    # Bead direction = +x for every element (axis 1 in local frame)
+    orientations = np.tile(np.array([[1.0, 0.0, 0.0]]), (n_els, 1))
+
+    t_ip_old = np.full((n_els, 8), t_start)
+    t_ip_new = np.full((n_els, 8), t_start - delta_t)
+    sigma_ip = np.zeros((n_els, 8, 6))
+
+    t0 = time.perf_counter()
+    u, sigma_ip = mech_solve(
+        nodes, elements, orientations, fea.DEFAULT_MECH_PARAMS,
+        t_ip_old, t_ip_new, sigma_ip,
+    )
+    dt = time.perf_counter() - t0
+
+    # Reshape u for reporting / pyvista
+    u_nodal = u.reshape(-1, 3)
+    z0_mask = np.abs(nodes[:, 2]) < 1e-9
+    z0_disp_max = float(np.abs(u_nodal[z0_mask]).max()) if z0_mask.any() else 0.0
+    u_mag = np.linalg.norm(u_nodal, axis=1)
+
+    sxx = sigma_ip[:, :, 0]
+    syy = sigma_ip[:, :, 1]
+    szz = sigma_ip[:, :, 2]
+    print(f"  elapsed       : {dt:.3f} s")
+    print(f"  |u|_max       : {u_mag.max() * 1e6:.2f} um")
+    print(f"  z=0 |u|_max   : {z0_disp_max * 1e9:.3e} nm  (should be ~0)")
+    print(f"  sxx range     : {sxx.min()/1e6:+.3f} .. {sxx.max()/1e6:+.3f} MPa")
+    print(f"  syy range     : {syy.min()/1e6:+.3f} .. {syy.max()/1e6:+.3f} MPa")
+    print(f"  szz range     : {szz.min()/1e6:+.3f} .. {szz.max()/1e6:+.3f} MPa")
+
+    # Sanity: pinned face must not move; in-plane stress must dominate sz
+    assert z0_disp_max < 1e-12, f"z=0 nodes moved: {z0_disp_max}"
+    assert abs(sxx).max() > abs(szz).max(), "Expected in-plane stress > sigma_zz"
+    print("  PASSED")
+
+    return nodes, elements, u_nodal, sigma_ip
+
+
+def plot_pinned_cube_pyvista(nodes, elements, u_nodal, sigma_ip,
+                             warp_factor=None, component=0):
+    """Two-panel pyvista view: undeformed wireframe + warped mesh colored by sigma.
+
+    component: Voigt index for the cell scalar (0=sxx, 1=syy, 2=szz, 3=syz,
+    4=szx, 5=sxy).
+    """
+    import pyvista as pv
+
+    _header("PYVISTA: pinned-cube residual stresses + warpage")
+
+    n_els = elements.shape[0]
+    cells = np.hstack([
+        np.full((n_els, 1), 8, dtype=np.int64), elements
+    ]).ravel()
+    cell_types = np.full(n_els, 12, dtype=np.uint8)  # VTK_HEXAHEDRON
+
+    grid = pv.UnstructuredGrid(cells, cell_types, nodes)
+
+    # Per-cell IP-averaged stresses (MPa) for the requested Voigt component
+    comp_names = ["sxx", "syy", "szz", "syz", "szx", "sxy"]
+    sigma_cell = sigma_ip.mean(axis=1) / 1e6  # (n_els, 6) in MPa
+    grid.cell_data["sigma_xx [MPa]"] = sigma_cell[:, 0]
+    grid.cell_data["sigma_yy [MPa]"] = sigma_cell[:, 1]
+    grid.cell_data["sigma_zz [MPa]"] = sigma_cell[:, 2]
+
+    # Nodal displacement vector field (m) and magnitude (um)
+    grid.point_data["Displacement"] = u_nodal
+    grid.point_data["|u| [um]"] = np.linalg.norm(u_nodal, axis=1) * 1e6
+
+    # Auto warp factor: target ~10% of mesh diagonal
+    if warp_factor is None:
+        diag = float(np.linalg.norm(nodes.max(axis=0) - nodes.min(axis=0)))
+        u_max = float(np.linalg.norm(u_nodal, axis=1).max())
+        warp_factor = 0.1 * diag / u_max if u_max > 0 else 1.0
+    print(f"  warp factor  : {warp_factor:.1f}x")
+
+    warped = grid.warp_by_vector("Displacement", factor=warp_factor)
+    warped.set_active_scalars(f"sigma_{comp_names[component][1:]} [MPa]")
+
+    pl = pv.Plotter(shape=(1, 2), title="Pinned-cube cooling — residual stresses")
+
+    # Left: undeformed wireframe + |u| colormap on nodes
+    pl.subplot(0, 0)
+    pl.add_text("Undeformed mesh\n(coloured by |u|)", font_size=10)
+    pl.add_mesh(
+        grid.copy(),
+        scalars="|u| [um]",
+        cmap="viridis",
+        show_edges=True,
+        edge_color="black",
+        line_width=0.5,
+        scalar_bar_args={"title": "|u| [um]"},
+    )
+
+    # Right: warped mesh colored by sigma
+    pl.subplot(0, 1)
+    pl.add_text(
+        f"Warped mesh ({warp_factor:.0f}x)\nsigma_{comp_names[component][1:]} [MPa]",
+        font_size=10,
+    )
+    pl.add_mesh(
+        warped,
+        scalars=f"sigma_{comp_names[component][1:]} [MPa]",
+        cmap="coolwarm",
+        show_edges=True,
+        edge_color="grey",
+        line_width=0.5,
+        scalar_bar_args={"title": f"sigma_{comp_names[component][1:]} [MPa]"},
+    )
+
+    pl.link_views()
+    pl.show()
+
+
 def test_vtk_output(nodes, elements, nodal_temps):
     import thermal_fea as fea
 
@@ -451,7 +586,20 @@ def main():
     parser.add_argument("--elements", default=None, help="Abaqus element file")
     parser.add_argument("--toolpath", default=None, help="Toolpath event series file")
     parser.add_argument("--no-plot", action="store_true", help="Skip 3D plotting")
+    parser.add_argument("--mech-only", action="store_true",
+                        help="Run only the pinned-cube residual-stress test + pyvista")
     args = parser.parse_args()
+
+    if args.mech_only:
+        m_nodes, m_els, m_u, m_sig = test_pinned_cube_cooling()
+        if not args.no_plot:
+            try:
+                import pyvista  # noqa: F401
+            except ImportError:
+                print("\npyvista not installed. Install with:  pip install pyvista")
+                return
+            plot_pinned_cube_pyvista(m_nodes, m_els, m_u, m_sig)
+        return
 
     use_real = args.nodes and args.elements
     tmp_dir = None
@@ -488,6 +636,9 @@ def main():
     # ---- Mini simulation + plot ----
     snapshots = run_mini_simulation(nodes, elements, layers)
 
+    # ---- Pinned-cube residual-stress test ----
+    m_nodes, m_els, m_u, m_sig = test_pinned_cube_cooling()
+
     _header("ALL TESTS PASSED")
 
     if not args.no_plot:
@@ -498,6 +649,7 @@ def main():
             print("Skipping 3D plot.")
             return
         plot_results_pyvista(nodes, elements, snapshots)
+        plot_pinned_cube_pyvista(m_nodes, m_els, m_u, m_sig)
 
     # Cleanup synthetic temp files
     if tmp_dir:

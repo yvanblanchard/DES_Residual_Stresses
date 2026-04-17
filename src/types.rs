@@ -37,6 +37,35 @@ impl Default for ThermalParams {
     }
 }
 
+/// Orthotropic mechanical parameters in the local (bead-aligned) frame.
+///
+/// Axes: 1 = bead deposition direction, 3 = build (global z),
+/// 2 = 3 x 1. The 2-3 plane is treated as the plane of transverse isotropy
+/// in Bhandari 2023, but the struct allows fully orthotropic input.
+///
+/// Poisson ratios are major: `nu[0] = nu12`, `nu[1] = nu23`, `nu[2] = nu31`.
+/// Shear moduli ordering matches: `g[0] = G12`, `g[1] = G23`, `g[2] = G31`.
+pub struct MechParams {
+    pub e: [f64; 3],
+    pub nu: [f64; 3],
+    pub g: [f64; 3],
+    pub alpha: [f64; 3],
+    pub t_glass: f64,
+}
+
+impl Default for MechParams {
+    /// CF-ABS values from Bhandari & Lopez-Anido 2023 (Tables IV and text).
+    fn default() -> Self {
+        Self {
+            e: [4900.0e6, 2500.0e6, 2500.0e6],
+            nu: [0.18, 0.36, 0.36],
+            g: [900.0e6, 900.0e6, 900.0e6],
+            alpha: [25.0e-6, 40.0e-6, 80.0e-6],
+            t_glass: 373.0,
+        }
+    }
+}
+
 /// COO-format sparse matrix triples for assembly.
 pub struct SparseTriples {
     pub rows: Vec<usize>,

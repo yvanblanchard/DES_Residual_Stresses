@@ -8,6 +8,12 @@ pub mod activation;
 pub mod merge;
 pub mod neighbors;
 pub mod io;
+pub mod des_material;
+pub mod des_stiffness;
+pub mod des_thermal_load;
+pub mod des_residual_load;
+pub mod des_stress;
+pub mod des_mech_merge;
 mod pybridge;
 
 use pyo3::prelude::*;
@@ -23,5 +29,11 @@ fn _thermal_fea(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pybridge::interpolate_to_integration_pts, m)?)?;
     m.add_function(wrap_pyfunction!(pybridge::merge_layers_py, m)?)?;
     m.add_function(wrap_pyfunction!(pybridge::write_vtk_py, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::assemble_stiffness, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::assemble_thermal_load, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::assemble_residual_load, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::update_stresses, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::merge_mech_state_py, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::write_vtk_mech_py, m)?)?;
     Ok(())
 }
