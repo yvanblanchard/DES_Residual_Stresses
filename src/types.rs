@@ -136,6 +136,29 @@ impl Default for MechParams {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CrystParams {
+    pub n: f64,
+    pub k_table: PropertyTable,
+    pub x_c_max: f64,
+    pub shrinkage: [f64; 3],
+    pub t_melt: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PronyBranch {
+    pub g: f64,
+    pub tau: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PronyParams {
+    pub branches: Vec<PronyBranch>,
+    pub t_ref: f64,
+    pub c1: f64,
+    pub c2: f64,
+}
+
 /// COO-format sparse matrix triples for assembly.
 pub struct SparseTriples {
     pub rows: Vec<usize>,

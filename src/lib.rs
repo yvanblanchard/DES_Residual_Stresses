@@ -13,6 +13,8 @@ pub mod des_stiffness;
 pub mod des_thermal_load;
 pub mod des_residual_load;
 pub mod des_stress;
+pub mod des_crystallinity;
+pub mod des_viscoelastic;
 pub mod des_mech_merge;
 mod pybridge;
 
@@ -35,5 +37,6 @@ fn _thermal_fea(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pybridge::update_stresses, m)?)?;
     m.add_function(wrap_pyfunction!(pybridge::merge_mech_state_py, m)?)?;
     m.add_function(wrap_pyfunction!(pybridge::write_vtk_mech_py, m)?)?;
+    m.add_function(wrap_pyfunction!(pybridge::evolve_crystallinity_py, m)?)?;
     Ok(())
 }

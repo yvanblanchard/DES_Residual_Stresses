@@ -20,11 +20,16 @@ use crate::quadrature::{shape_derivatives, jacobian_and_b, GAUSS_PTS_3D};
 pub fn element_residual_load(
     coords: &[[f64; 3]; 8],
     sigma_ip: &[[f64; 6]; 8],
+    prony_relax: Option<&[[f64; 6]; 8]>,
 ) -> [f64; 24] {
     let mut f_e = [0.0f64; 24];
 
     for (ip, gp) in GAUSS_PTS_3D.iter().enumerate() {
-        let s = &sigma_ip[ip];
+        let mut s_eff = sigma_ip[ip];
+        if let Some(relax) = prony_relax {
+            for i in 0..6 { s_eff[i] -= relax[ip][i]; }
+        }
+        let s = &s_eff;
         if s.iter().all(|v| *v == 0.0) {
             continue;
         }
@@ -53,6 +58,7 @@ pub fn assemble_residual_load(
     nodes: &Array2<f64>,
     elements: &Array2<usize>,
     sigma_ip: &Array3<f64>,
+    prony_relax: Option<&Array3<f64>>,
 ) -> Array1<f64> {
     let n_els = elements.nrows();
     let n_nodes = nodes.nrows();
@@ -71,7 +77,12 @@ pub fn assemble_residual_load(
                 s_e[ip][c] = sigma_ip[[k, ip, c]];
             }
         }
-        let f_e = element_residual_load(&coords, &s_e);
+        let relax_e = prony_relax.map(|pr| {
+            let mut r_e = [[0.0f64; 6]; 8];
+            for ip in 0..8 { for c in 0..6 { r_e[ip][c] = pr[[k, ip, c]]; } }
+            r_e
+        });
+        let f_e = element_residual_load(&coords, &s_e, relax_e.as_ref());
         for i in 0..24 {
             let g = 3 * nds[i / 3] + (i % 3);
             f[g] += f_e[i];
@@ -96,7 +107,7 @@ mod tests {
     fn zero_sigma_gives_zero_load() {
         let coords = unit_cube_coords();
         let s = [[0.0f64; 6]; 8];
-        let f = element_residual_load(&coords, &s);
+        let f = element_residual_load(&coords, &s, None);
         for v in f.iter() { assert_eq!(*v, 0.0); }
     }
 
@@ -107,7 +118,7 @@ mod tests {
         // reaction in each global direction (rigid-translation kernel of B).
         let coords = unit_cube_coords();
         let s_ip: [[f64; 6]; 8] = [[3.0e6, -1.5e6, 2.0e6, 0.7e6, -0.4e6, 0.9e6]; 8];
-        let f = element_residual_load(&coords, &s_ip);
+        let f = element_residual_load(&coords, &s_ip, None);
         let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for d in 0..3 {
             let s: f64 = (0..8).map(|j| f[3 * j + d]).sum();
@@ -125,7 +136,7 @@ mod tests {
         let coords = unit_cube_coords();
         let mut s_ip = [[0.0f64; 6]; 8];
         for ip in 0..8 { s_ip[ip][0] = 1.0e6; }
-        let f = element_residual_load(&coords, &s_ip);
+        let f = element_residual_load(&coords, &s_ip, None);
         assert!(f[0] < 0.0, "F_x at node 0 = {}", f[0]);
         assert!(f[18] > 0.0, "F_x at node 6 = {}", f[18]);
         // y/z components vanish for pure σ_xx (sums to zero per row, and by
@@ -145,14 +156,14 @@ mod tests {
         let elements = array![[0usize, 1, 2, 3, 4, 5, 6, 7]];
         let mut sigma = Array3::<f64>::zeros((1, 8, 6));
         for ip in 0..8 { sigma[[0, ip, 0]] = 1.0e6; }
-        let f = assemble_residual_load(&nodes, &elements, &sigma);
+        let f = assemble_residual_load(&nodes, &elements, &sigma, None);
         assert_eq!(f.len(), 24);
 
         // Single-element case: assembled vector equals element vector.
         let coords = unit_cube_coords();
         let mut s_ip = [[0.0f64; 6]; 8];
         for ip in 0..8 { s_ip[ip][0] = 1.0e6; }
-        let fe = element_residual_load(&coords, &s_ip);
+        let fe = element_residual_load(&coords, &s_ip, None);
         for i in 0..24 {
             assert!((f[i] - fe[i]).abs() < 1e-9, "f[{}] = {} vs {}", i, f[i], fe[i]);
         }
@@ -177,7 +188,7 @@ mod tests {
         for ip in 0..8 {
             let dt = t_new[ip] - t_old[ip];
             let t_avg = 0.5 * (t_new[ip] + t_old[ip]);
-            let eps = thermal_strain_local(&ps, t_avg, dt);
+            let eps = thermal_strain_local(&ps, t_avg, dt, None);
             let mut sigma_local = [0.0f64; 6];
             for i in 0..6 {
                 let mut s = 0.0;
@@ -191,8 +202,8 @@ mod tests {
             }
         }
 
-        let f_res = element_residual_load(&coords, &s_ip);
-        let f_th = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
+        let f_res = element_residual_load(&coords, &s_ip, None);
+        let f_th = element_thermal_load(&coords, &p, &r, &t_old, &t_new, None, None);
         let fmax = f_th.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for i in 0..24 {
             assert!((f_res[i] - f_th[i]).abs() < 1e-9 * fmax.max(1.0),

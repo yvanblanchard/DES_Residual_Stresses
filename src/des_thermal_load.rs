@@ -13,8 +13,9 @@
 use ndarray::{Array1, Array2};
 
 use crate::des_material::{bond_stress, build_local_frame, stiffness, thermal_strain_local};
+use crate::des_viscoelastic::{prony_factors, algorithmic_stiffness};
 use crate::quadrature::{shape_derivatives, jacobian_and_b, GAUSS_PTS_3D};
-use crate::types::MechParams;
+use crate::types::{MechParams, CrystParams, PronyParams};
 
 /// Multiply a 6x6 by a 6-vector.
 #[inline]
@@ -41,6 +42,8 @@ pub fn element_thermal_load(
     r: &[[f64; 3]; 3],
     t_old: &[f64; 8],
     t_new: &[f64; 8],
+    cryst: Option<(&CrystParams, &[f64; 8], &[f64; 8])>,
+    prony: Option<(&PronyParams, f64)>,
 ) -> [f64; 24] {
     let t_sigma = bond_stress(r);
     let mut f_e = [0.0f64; 24];
@@ -49,11 +52,18 @@ pub fn element_thermal_load(
         let dt = t_new[ip] - t_old[ip];
         let t_avg = 0.5 * (t_new[ip] + t_old[ip]);
         let scalar = params.eval_at(t_avg);
-        let eps_th = thermal_strain_local(&scalar, t_avg, dt);
+        let cryst_ip = cryst.map(|(cp, xc_old, xc_new)| (cp, xc_old[ip], xc_new[ip]));
+        let eps_th = thermal_strain_local(&scalar, t_avg, dt, cryst_ip);
         if eps_th.iter().all(|v| *v == 0.0) {
             continue;
         }
-        let c_local = stiffness(&scalar);
+        let c0_local = stiffness(&scalar);
+        let c_local = if let Some((pp, dt_real)) = prony {
+            let factors = prony_factors(dt_real, t_avg, pp);
+            algorithmic_stiffness(&c0_local, pp, &factors)
+        } else {
+            c0_local
+        };
         let sigma_local = mat6_vec(&c_local, &eps_th);
         let sigma_global = mat6_vec(&t_sigma, &sigma_local);
 
@@ -83,6 +93,8 @@ pub fn assemble_thermal_load(
     params: &MechParams,
     t_ip_old: &Array2<f64>,
     t_ip_new: &Array2<f64>,
+    cryst: Option<(&CrystParams, &Array2<f64>, &Array2<f64>)>,
+    prony: Option<(&PronyParams, f64)>,
 ) -> Array1<f64> {
     let n_els = elements.nrows();
     let n_nodes = nodes.nrows();
@@ -105,7 +117,17 @@ pub fn assemble_thermal_load(
             t_new[ip] = t_ip_new[[k, ip]];
         }
 
-        let f_e = element_thermal_load(&coords, params, &r, &t_old, &t_new);
+        let cryst_el = cryst.map(|(cp, xc_old, xc_new)| {
+            let mut xo = [0.0f64; 8];
+            let mut xn = [0.0f64; 8];
+            for ip in 0..8 { xo[ip] = xc_old[[k, ip]]; xn[ip] = xc_new[[k, ip]]; }
+            (cp, xo, xn)
+        });
+        let cryst_ref = cryst_el.as_ref().map(|(cp, xo, xn)| (*cp, xo.as_slice(), xn.as_slice()));
+        let cryst_arg: Option<(&CrystParams, &[f64; 8], &[f64; 8])> = cryst_ref.map(|(cp, xo, xn)| {
+            (cp, <&[f64; 8]>::try_from(xo).unwrap(), <&[f64; 8]>::try_from(xn).unwrap())
+        });
+        let f_e = element_thermal_load(&coords, params, &r, &t_old, &t_new, cryst_arg, prony);
         for i in 0..24 {
             let g = 3 * nds[i / 3] + (i % 3);
             f[g] += f_e[i];
@@ -138,7 +160,7 @@ mod tests {
         let p = MechParams::default();
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t = [300.0; 8];
-        let f = element_thermal_load(&coords, &p, &r, &t, &t);
+        let f = element_thermal_load(&coords, &p, &r, &t, &t, None, None);
         for v in f.iter() { assert_eq!(*v, 0.0); }
     }
 
@@ -149,7 +171,7 @@ mod tests {
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_old = [p.t_glass + 50.0; 8];
         let t_new = [p.t_glass + 40.0; 8];
-        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new, None, None);
         for v in f.iter() { assert_eq!(*v, 0.0); }
     }
 
@@ -160,7 +182,7 @@ mod tests {
         let r = build_local_frame([0.6, 0.8, 0.0]);
         let t_old = [350.0; 8];
         let t_new = [300.0; 8];
-        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new, None, None);
         let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for d in 0..3 {
             let s: f64 = (0..8).map(|j| f[3 * j + d]).sum();
@@ -176,7 +198,7 @@ mod tests {
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_old = [350.0; 8];
         let t_new = [300.0; 8];
-        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new);
+        let f = element_thermal_load(&coords, &p, &r, &t_old, &t_new, None, None);
         assert!(f[0] > 0.0, "F_x at node 0 = {}", f[0]);
         assert!(f[1] > 0.0, "F_y at node 0 = {}", f[1]);
         assert!(f[2] > 0.0, "F_z at node 0 = {}", f[2]);
@@ -192,7 +214,7 @@ mod tests {
         let p = MechParams::default();
         let t_old = Array2::from_elem((1, 8), 350.0);
         let t_new = Array2::from_elem((1, 8), 300.0);
-        let f = assemble_thermal_load(&nodes, &elements, &orient, &p, &t_old, &t_new);
+        let f = assemble_thermal_load(&nodes, &elements, &orient, &p, &t_old, &t_new, None, None);
         assert_eq!(f.len(), 24);
         let r = build_local_frame([1.0, 0.0, 0.0]);
         let t_o = [350.0; 8];
@@ -201,7 +223,7 @@ mod tests {
             [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
         ];
-        let fe = element_thermal_load(&coords, &p, &r, &t_o, &t_n);
+        let fe = element_thermal_load(&coords, &p, &r, &t_o, &t_n, None, None);
         for i in 0..24 {
             assert!((f[i] - fe[i]).abs() < 1e-12);
         }

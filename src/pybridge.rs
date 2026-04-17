@@ -1,11 +1,11 @@
-use numpy::{PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, IntoPyArray};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, IntoPyArray};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use ndarray::{Array1, Array2};
 
 use crate::{mesh, conduction, convection, temperature, activation, merge, io};
-use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge};
-use crate::types::{MechParams, PropertyTable};
+use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge, des_crystallinity};
+use crate::types::{MechParams, PropertyTable, CrystParams, PronyParams, PronyBranch};
 
 /// Read an Abaqus-format mesh. Returns (nodes, elements, volumes).
 #[pyfunction]
@@ -210,6 +210,7 @@ pub fn write_vtk_py(
 ///
 /// `t_ip`: (n_els, 8) IP temperatures at which to evaluate material properties.
 #[pyfunction]
+#[pyo3(signature = (nodes, elements, orientations, mech_params, t_ip, prony_params=None, dt=None))]
 pub fn assemble_stiffness<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
@@ -217,20 +218,28 @@ pub fn assemble_stiffness<'py>(
     orientations: PyReadonlyArray2<f64>,
     mech_params: PyObject,
     t_ip: PyReadonlyArray2<f64>,
+    prony_params: Option<PyReadonlyArray1<f64>>,
+    dt: Option<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let orient_arr = orientations.as_array().to_owned();
     let p = unpack_mech_params_flex(py, &mech_params)?;
     let t_ip_arr = t_ip.as_array().to_owned();
+    let pp = prony_params.as_ref().map(|a| unpack_prony_params(&a.as_array())).transpose()?;
+    let prony_arg = match (&pp, dt) {
+        (Some(pp), Some(dt)) => Some((pp, dt)),
+        _ => None,
+    };
     let triples = des_stiffness::generate_stiffness_matrices(
-        &nodes_arr, &elements_usize, &orient_arr, &p, &t_ip_arr,
+        &nodes_arr, &elements_usize, &orient_arr, &p, &t_ip_arr, prony_arg,
     );
     sparse_to_py(py, &triples)
 }
 
 /// Assemble the global thermal load vector (length 3N).
 #[pyfunction]
+#[pyo3(signature = (nodes, elements, orientations, mech_params, t_ip_old, t_ip_new, cryst_params=None, xc_old=None, xc_new=None, prony_params=None, dt=None))]
 pub fn assemble_thermal_load<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
@@ -239,6 +248,11 @@ pub fn assemble_thermal_load<'py>(
     mech_params: PyObject,
     t_ip_old: PyReadonlyArray2<f64>,
     t_ip_new: PyReadonlyArray2<f64>,
+    cryst_params: Option<PyReadonlyArray1<f64>>,
+    xc_old: Option<PyReadonlyArray2<f64>>,
+    xc_new: Option<PyReadonlyArray2<f64>>,
+    prony_params: Option<PyReadonlyArray1<f64>>,
+    dt: Option<f64>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
@@ -246,30 +260,50 @@ pub fn assemble_thermal_load<'py>(
     let p = unpack_mech_params_flex(py, &mech_params)?;
     let t_old = t_ip_old.as_array().to_owned();
     let t_new = t_ip_new.as_array().to_owned();
+    let cp = cryst_params.as_ref().map(|a| unpack_cryst_params(&a.as_array())).transpose()?;
+    let xc_old_arr = xc_old.map(|a| a.as_array().to_owned());
+    let xc_new_arr = xc_new.map(|a| a.as_array().to_owned());
+    let cryst_arg = match (&cp, &xc_old_arr, &xc_new_arr) {
+        (Some(cp), Some(xo), Some(xn)) => Some((cp, xo, xn)),
+        _ => None,
+    };
+    let pp = prony_params.as_ref().map(|a| unpack_prony_params(&a.as_array())).transpose()?;
+    let prony_arg = match (&pp, dt) {
+        (Some(pp), Some(dt)) => Some((pp, dt)),
+        _ => None,
+    };
     let f = des_thermal_load::assemble_thermal_load(
         &nodes_arr, &elements_usize, &orient_arr, &p, &t_old, &t_new,
+        cryst_arg.map(|(cp, xo, xn)| (cp as &CrystParams, xo as &Array2<f64>, xn as &Array2<f64>)),
+        prony_arg.map(|(pp, dt)| (pp as &PronyParams, dt)),
     );
     Ok(f.into_pyarray(py))
 }
 
 /// Assemble the global residual-stress load vector (length 3N).
 #[pyfunction]
+#[pyo3(signature = (nodes, elements, sigma_ip, prony_relax=None))]
 pub fn assemble_residual_load<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
     elements: PyReadonlyArray2<i64>,
     sigma_ip: PyReadonlyArray3<f64>,
+    prony_relax: Option<PyReadonlyArray3<f64>>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let sigma = sigma_ip.as_array().to_owned();
-    let f = des_residual_load::assemble_residual_load(&nodes_arr, &elements_usize, &sigma);
+    let relax = prony_relax.map(|a| a.as_array().to_owned());
+    let f = des_residual_load::assemble_residual_load(
+        &nodes_arr, &elements_usize, &sigma, relax.as_ref(),
+    );
     Ok(f.into_pyarray(py))
 }
 
 /// Update IP stresses given the nodal displacement increment. Returns the new
 /// (n_els, 8, 6) σ array (input is not mutated).
 #[pyfunction]
+#[pyo3(signature = (nodes, elements, orientations, mech_params, u, t_ip_old, t_ip_new, sigma_ip, cryst_params=None, xc_old=None, xc_new=None, prony_params=None, dt=None, h_ip=None))]
 pub fn update_stresses<'py>(
     py: Python<'py>,
     nodes: PyReadonlyArray2<f64>,
@@ -280,7 +314,13 @@ pub fn update_stresses<'py>(
     t_ip_old: PyReadonlyArray2<f64>,
     t_ip_new: PyReadonlyArray2<f64>,
     sigma_ip: PyReadonlyArray3<f64>,
-) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    cryst_params: Option<PyReadonlyArray1<f64>>,
+    xc_old: Option<PyReadonlyArray2<f64>>,
+    xc_new: Option<PyReadonlyArray2<f64>>,
+    prony_params: Option<PyReadonlyArray1<f64>>,
+    dt: Option<f64>,
+    h_ip: Option<PyReadonlyArray4<f64>>,
+) -> PyResult<Bound<'py, PyTuple>> {
     let nodes_arr = nodes.as_array().to_owned();
     let elements_usize = to_usize_array2(&elements.as_array().to_owned());
     let orient_arr = orientations.as_array().to_owned();
@@ -289,11 +329,35 @@ pub fn update_stresses<'py>(
     let t_old = t_ip_old.as_array().to_owned();
     let t_new = t_ip_new.as_array().to_owned();
     let mut sigma = sigma_ip.as_array().to_owned();
-    des_stress::update_stresses(
+    let cp = cryst_params.as_ref().map(|a| unpack_cryst_params(&a.as_array())).transpose()?;
+    let xc_old_arr = xc_old.map(|a| a.as_array().to_owned());
+    let xc_new_arr = xc_new.map(|a| a.as_array().to_owned());
+    let cryst_arg = match (&cp, &xc_old_arr, &xc_new_arr) {
+        (Some(cp), Some(xo), Some(xn)) => Some((cp as &CrystParams, xo as &Array2<f64>, xn as &Array2<f64>)),
+        _ => None,
+    };
+    let pp = prony_params.as_ref().map(|a| unpack_prony_params(&a.as_array())).transpose()?;
+    let prony_arg = match (&pp, dt) {
+        (Some(pp), Some(dt)) => Some((pp as &PronyParams, dt)),
+        _ => None,
+    };
+    let h_arr = h_ip.map(|a| a.as_array().to_owned());
+    let h_ip_new = des_stress::update_stresses(
         &nodes_arr, &elements_usize, &orient_arr, &p,
         &u_arr, &t_old, &t_new, &mut sigma,
+        cryst_arg, prony_arg, h_arr.as_ref(),
     );
-    Ok(sigma.into_pyarray(py))
+    let sigma_py = sigma.into_pyarray(py);
+    match h_ip_new {
+        Some(h) => Ok(PyTuple::new(py, &[
+            sigma_py.into_any(),
+            h.into_pyarray(py).into_any(),
+        ])?),
+        None => Ok(PyTuple::new(py, &[
+            sigma_py.into_any(),
+            py.None().into_bound(py),
+        ])?),
+    }
 }
 
 /// Project per-IP stress and orientations through a layer merge.
@@ -346,6 +410,24 @@ pub fn write_vtk_mech_py(
     let sigma = sigma_ip.as_array().to_owned();
     io::write_vtk_mech(filename, step_no, &nodes_arr, &elements_usize, &disp, &sigma);
     Ok(())
+}
+
+/// Evolve crystallinity at all integration points. Returns x_c_ip_new (n_els, 8).
+#[pyfunction]
+pub fn evolve_crystallinity_py<'py>(
+    py: Python<'py>,
+    t_ip_old: PyReadonlyArray2<f64>,
+    t_ip_new: PyReadonlyArray2<f64>,
+    dt: f64,
+    x_c_ip: PyReadonlyArray2<f64>,
+    cryst_params: PyReadonlyArray1<f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let t_old = t_ip_old.as_array().to_owned();
+    let t_new = t_ip_new.as_array().to_owned();
+    let mut xc = x_c_ip.as_array().to_owned();
+    let cp = unpack_cryst_params(&cryst_params.as_array())?;
+    des_crystallinity::evolve_crystallinity(&t_old, &t_new, dt, &mut xc, &cp);
+    Ok(xc.into_pyarray(py))
 }
 
 // --- Helpers ---
@@ -416,6 +498,52 @@ fn unpack_mech_params_flex(py: Python<'_>, obj: &PyObject) -> PyResult<MechParam
     Err(pyo3::exceptions::PyTypeError::new_err(
         "mech_params must be a 1-D array (13,) or 2-D array (N, 14)",
     ))
+}
+
+/// Unpack cryst_params: [n, x_c_max, t_melt, shrinkage_1, shrinkage_2, shrinkage_3, T1, K1, T2, K2, ...]
+fn unpack_cryst_params(v: &ndarray::ArrayView1<f64>) -> PyResult<CrystParams> {
+    if v.len() < 8 || (v.len() - 6) % 2 != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            format!("cryst_params must have 6 + 2*N_k entries, got {}", v.len()),
+        ));
+    }
+    let n_k = (v.len() - 6) / 2;
+    let mut temps = Vec::with_capacity(n_k);
+    let mut vals = Vec::with_capacity(n_k);
+    for i in 0..n_k {
+        temps.push(v[6 + 2 * i]);
+        vals.push(v[6 + 2 * i + 1]);
+    }
+    Ok(CrystParams {
+        n: v[0],
+        x_c_max: v[1],
+        t_melt: v[2],
+        shrinkage: [v[3], v[4], v[5]],
+        k_table: PropertyTable::new(temps, vals),
+    })
+}
+
+/// Unpack prony_params: [t_ref, c1, c2, g1, tau1, g2, tau2, ...]
+fn unpack_prony_params(v: &ndarray::ArrayView1<f64>) -> PyResult<PronyParams> {
+    if v.len() < 5 || (v.len() - 3) % 2 != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            format!("prony_params must have 3 + 2*N_branches entries, got {}", v.len()),
+        ));
+    }
+    let n_b = (v.len() - 3) / 2;
+    let mut branches = Vec::with_capacity(n_b);
+    for i in 0..n_b {
+        branches.push(PronyBranch {
+            g: v[3 + 2 * i],
+            tau: v[3 + 2 * i + 1],
+        });
+    }
+    Ok(PronyParams {
+        t_ref: v[0],
+        c1: v[1],
+        c2: v[2],
+        branches,
+    })
 }
 
 fn to_usize_array2(arr: &Array2<i64>) -> Array2<usize> {

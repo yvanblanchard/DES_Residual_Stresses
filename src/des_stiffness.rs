@@ -8,8 +8,9 @@
 use ndarray::Array2;
 
 use crate::des_material::{build_local_frame, rotate_stiffness, stiffness};
+use crate::des_viscoelastic::{prony_factors, algorithmic_stiffness};
 use crate::quadrature::{shape_derivatives, jacobian_and_b, GAUSS_PTS_3D};
-use crate::types::{MechParams, SparseTriples};
+use crate::types::{MechParams, PronyParams, SparseTriples};
 
 /// Build the 6x24 strain-displacement matrix B_u from the 3x8 gradient B.
 ///
@@ -46,11 +47,18 @@ pub fn element_stiffness(
     params: &MechParams,
     r: &[[f64; 3]; 3],
     t_ip: &[f64; 8],
+    prony: Option<(&PronyParams, f64)>,
 ) -> [[f64; 24]; 24] {
     let mut el_k = [[0.0f64; 24]; 24];
     for (ip, gp) in GAUSS_PTS_3D.iter().enumerate() {
         let scalar = params.eval_at(t_ip[ip]);
-        let c_local = stiffness(&scalar);
+        let c0_local = stiffness(&scalar);
+        let c_local = if let Some((pp, dt_real)) = prony {
+            let factors = prony_factors(dt_real, t_ip[ip], pp);
+            algorithmic_stiffness(&c0_local, pp, &factors)
+        } else {
+            c0_local
+        };
         let c_global = rotate_stiffness(&c_local, r);
 
         let dn = shape_derivatives(gp[0], gp[1], gp[2]);
@@ -94,6 +102,7 @@ pub fn generate_stiffness_matrices(
     orientations: &Array2<f64>,
     params: &MechParams,
     t_ip: &Array2<f64>,
+    prony: Option<(&PronyParams, f64)>,
 ) -> SparseTriples {
     let n_els = elements.nrows();
     let n_nodes = nodes.nrows();
@@ -117,7 +126,7 @@ pub fn generate_stiffness_matrices(
         let mut tip = [0.0f64; 8];
         for ip in 0..8 { tip[ip] = t_ip[[k, ip]]; }
 
-        let el_k = element_stiffness(&coords, params, &r, &tip);
+        let el_k = element_stiffness(&coords, params, &r, &tip, prony);
 
         for i in 0..24 {
             let gi = 3 * nds[i / 3] + (i % 3);
@@ -162,7 +171,7 @@ mod tests {
             [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
         ];
         let t_ip = [300.0f64; 8];
-        element_stiffness(&coords, &p, &r, &t_ip)
+        element_stiffness(&coords, &p, &r, &t_ip, None)
     }
 
     #[test]
@@ -245,7 +254,7 @@ mod tests {
         let orient = array![[1.0, 0.0, 0.0]];
         let p = MechParams::default();
         let t_ip = Array2::from_elem((1, 8), 300.0);
-        let t = generate_stiffness_matrices(&nodes, &elements, &orient, &p, &t_ip);
+        let t = generate_stiffness_matrices(&nodes, &elements, &orient, &p, &t_ip, None);
         assert_eq!(t.shape, (24, 24));
         assert_eq!(t.rows.len(), 576);
         assert_eq!(t.cols.len(), 576);

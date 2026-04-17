@@ -4,7 +4,7 @@
 //! strain = [e11, e22, e33, 2e23, 2e31, 2e12] (engineering shears).
 //! All quantities are in SI units (Pa, K, 1/K).
 
-use crate::types::MechParamsScalar;
+use crate::types::{MechParamsScalar, CrystParams};
 
 /// 6x6 orthotropic compliance matrix in the local (material) frame.
 ///
@@ -126,12 +126,22 @@ pub fn rotate_stiffness(c_local: &[[f64; 6]; 6], r: &[[f64; 3]; 3]) -> [[f64; 6]
 /// evaluated at average temperature `t_avg`. Returns zeros at or above the
 /// glass transition temperature, which is the paper's surrogate for the
 /// short-term stress-relaxation regime above Tg.
-pub fn thermal_strain_local(p: &MechParamsScalar, t_avg: f64, dt: f64) -> [f64; 6] {
-    if t_avg >= p.t_glass {
+pub fn thermal_strain_local(
+    p: &MechParamsScalar, t_avg: f64, dt: f64,
+    cryst: Option<(&CrystParams, f64, f64)>,
+) -> [f64; 6] {
+    let mut eps = if t_avg >= p.t_glass {
         [0.0; 6]
     } else {
         [p.alpha[0] * dt, p.alpha[1] * dt, p.alpha[2] * dt, 0.0, 0.0, 0.0]
+    };
+    if let Some((cp, x_old, x_new)) = cryst {
+        let dx = x_new - x_old;
+        eps[0] += cp.shrinkage[0] * dx;
+        eps[1] += cp.shrinkage[1] * dx;
+        eps[2] += cp.shrinkage[2] * dx;
     }
+    eps
 }
 
 /// Rotate a Voigt strain vector with engineering shears from local to global.
@@ -267,7 +277,7 @@ mod tests {
     #[test]
     fn thermal_strain_zero_above_tg() {
         let p = default_scalar();
-        let above = thermal_strain_local(&p, p.t_glass + 1.0, -10.0);
+        let above = thermal_strain_local(&p, p.t_glass + 1.0, -10.0, None);
         for v in above.iter() {
             assert_eq!(*v, 0.0);
         }
@@ -277,7 +287,7 @@ mod tests {
     fn thermal_strain_below_tg_matches_alpha_times_dt() {
         let p = default_scalar();
         let dt = -10.0;
-        let eps = thermal_strain_local(&p, p.t_glass - 50.0, dt);
+        let eps = thermal_strain_local(&p, p.t_glass - 50.0, dt, None);
         assert_close(eps[0], p.alpha[0] * dt, 1e-15, "e11");
         assert_close(eps[1], p.alpha[1] * dt, 1e-15, "e22");
         assert_close(eps[2], p.alpha[2] * dt, 1e-15, "e33");
