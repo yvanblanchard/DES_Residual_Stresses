@@ -13,7 +13,6 @@ import argparse
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.sparse import coo_matrix
-from scipy.sparse.linalg import spsolve, cg
 
 import thermal_fea as fea
 
@@ -34,10 +33,10 @@ def mech_solve(reduced_nodes, reduced_elements, reduced_orientations,
     n_nodes = reduced_nodes.shape[0]
     ndof = 3 * n_nodes
 
-    Ku = build_sparse(fea.assemble_stiffness(
+    k_rows, k_cols, k_vals, k_n = fea.assemble_stiffness(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,
         t_ip_new,
-    ))
+    )
     F_th = fea.assemble_thermal_load(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,
         t_ip_old, t_ip_new,
@@ -51,19 +50,18 @@ def mech_solve(reduced_nodes, reduced_elements, reduced_orientations,
                                  3 * pinned_nodes + 2])
     free_mask = np.ones(ndof, dtype=bool)
     free_mask[fixed_dofs] = False
-    free_dofs = np.where(free_mask)[0]
+    free_dofs = np.where(free_mask)[0].astype(np.int64)
 
     u = np.zeros(ndof)
     if free_dofs.size > 0:
-        Kff = Ku[free_dofs, :][:, free_dofs]
-        if free_dofs.size < 30000:
-            u[free_dofs] = spsolve(Kff, F[free_dofs])
-        else:
-            u[free_dofs], info = cg(Kff, F[free_dofs], atol=1e-10)
-            if info != 0:
-                raise RuntimeError(f"CG solver did not converge (info={info})")
+        # Solve K_ff u_f = F_f directly in Rust via faer supernodal sparse
+        # Cholesky. K is SPD after the build-plate BC; faer sums duplicate
+        # COO entries during CSC construction so we pass the raw triples.
+        u[free_dofs] = fea.cholesky_solve(
+            k_rows, k_cols, k_vals, int(k_n), free_dofs, F[free_dofs],
+        )
 
-    sigma_ip_new = fea.update_stresses(
+    sigma_ip_new, _h_ip_new = fea.update_stresses(
         reduced_nodes, reduced_elements, reduced_orientations, mech_params,
         u, t_ip_old, t_ip_new, sigma_ip,
     )

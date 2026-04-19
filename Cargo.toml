@@ -12,3 +12,4 @@ ndarray = "0.16"
 numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }
 kiddo = "4"
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }

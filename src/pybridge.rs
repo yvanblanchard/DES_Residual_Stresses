@@ -4,7 +4,7 @@ use pyo3::types::PyTuple;
 use ndarray::{Array1, Array2};
 
 use crate::{mesh, conduction, convection, temperature, activation, merge, io};
-use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge, des_crystallinity};
+use crate::{des_stiffness, des_thermal_load, des_residual_load, des_stress, des_mech_merge, des_crystallinity, des_solver};
 use crate::types::{MechParams, PropertyTable, CrystParams, PronyParams, PronyBranch};
 
 /// Read an Abaqus-format mesh. Returns (nodes, elements, volumes).
@@ -428,6 +428,40 @@ pub fn evolve_crystallinity_py<'py>(
     let cp = unpack_cryst_params(&cryst_params.as_array())?;
     des_crystallinity::evolve_crystallinity(&t_old, &t_new, dt, &mut xc, &cp);
     Ok(xc.into_pyarray(py))
+}
+
+/// Solve K_ff u_f = F_f via faer sparse Cholesky on the free-DOF subspace.
+///
+/// Inputs are the COO triples of the full assembled K (both triangles, as
+/// produced by `assemble_stiffness`), the full DOF count, the free-DOF
+/// indices, and F restricted to the free DOFs.
+///
+/// `regularization` (optional, default 0.0): adds a scalar to every diagonal
+/// of K_ff before factorization. Use a small value (~1e-8 × max diagonal)
+/// to stabilize cases with disconnected/floating DOFs.
+#[pyfunction]
+#[pyo3(signature = (rows, cols, vals, ndof, free_dofs, rhs, regularization=0.0))]
+pub fn cholesky_solve<'py>(
+    py: Python<'py>,
+    rows: PyReadonlyArray1<i64>,
+    cols: PyReadonlyArray1<i64>,
+    vals: PyReadonlyArray1<f64>,
+    ndof: usize,
+    free_dofs: PyReadonlyArray1<i64>,
+    rhs: PyReadonlyArray1<f64>,
+    regularization: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let rows_v: Vec<usize> = rows.as_array().iter().map(|&x| x as usize).collect();
+    let cols_v: Vec<usize> = cols.as_array().iter().map(|&x| x as usize).collect();
+    let vals_v: Vec<f64> = vals.as_array().to_vec();
+    let free_v: Vec<usize> = free_dofs.as_array().iter().map(|&x| x as usize).collect();
+    let rhs_v: Vec<f64> = rhs.as_array().to_vec();
+
+    let u = des_solver::cholesky_solve(
+        &rows_v, &cols_v, &vals_v, ndof, &free_v, &rhs_v, regularization,
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok(Array1::from(u).into_pyarray(py))
 }
 
 // --- Helpers ---

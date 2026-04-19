@@ -82,9 +82,9 @@ def _make_hollow_cube(
     iz_arr = np.arange(nnz)
     gx, gy, gz = np.meshgrid(ix_arr, iy_arr, iz_arr, indexing='ij')
     nodes = np.column_stack([
-        gx.ravel() * dx,
-        gy.ravel() * dy,
-        gz.ravel() * dz,
+        gx.ravel(order='F') * dx,
+        gy.ravel(order='F') * dy,
+        gz.ravel(order='F') * dz,
     ])
 
     # --- Element connectivity for *all* hex cells (vectorised) ---
@@ -376,7 +376,8 @@ def test_pinned_cube_cooling(nx=4, ny=4, nz=4, dx=0.005, dy=0.005, dz=0.005,
 
     # Sanity: pinned face must not move; in-plane stress must dominate sz
     assert z0_disp_max < 1e-12, f"z=0 nodes moved: {z0_disp_max}"
-    assert abs(sxx).max() > abs(szz).max(), "Expected in-plane stress > sigma_zz"
+    s_ip_max = max(abs(sxx).max(), abs(syy).max())
+    assert s_ip_max > abs(szz).max(), "Expected in-plane stress > sigma_zz"
     print("  PASSED")
 
     return nodes, elements, u_nodal, sigma_ip
@@ -504,10 +505,13 @@ def test_hollow_cube_cooling(nz=100, delta_t=50.0):
     print(f"  box : {outer}m x {outer}m x {height}m, wall={wall}m")
 
     # Bead direction: layer-wise toolpath going around the perimeter.
-    # Approximate by using the element centroid's orientation along the
-    # wall — but for a uniform cool-down the orientation mainly matters
-    # for the anisotropic CTE split.  Use +x as a default.
-    orientations = np.tile(np.array([[1.0, 0.0, 0.0]]), (n_els, 1))
+    # y-walls (perpendicular to y): bead runs along x → [1,0,0]
+    # x-walls (perpendicular to x): bead runs along y → [0,1,0]
+    # Corner elements belong to both walls; y-wall convention wins (arbitrary).
+    centroids = np.mean(nodes[elements], axis=1)
+    on_y_wall = (centroids[:, 1] < wall) | (centroids[:, 1] > outer - wall)
+    orientations = np.tile(np.array([[0.0, 1.0, 0.0]]), (n_els, 1))  # default: x-wall
+    orientations[on_y_wall] = [1.0, 0.0, 0.0]  # y-wall (+ corners)
 
     t_start = 350.0  # below T_glass so CTE is active
     t_ip_old = np.full((n_els, 8), t_start)
@@ -538,7 +542,8 @@ def test_hollow_cube_cooling(nz=100, delta_t=50.0):
 
     # Sanity checks
     assert z0_disp_max < 1e-12, f"z=0 nodes moved: {z0_disp_max}"
-    assert abs(sxx).max() > abs(szz).max(), "Expected in-plane stress > sigma_zz"
+    s_ip_max = max(abs(sxx).max(), abs(syy).max())
+    assert s_ip_max > abs(szz).max(), "Expected in-plane stress > sigma_zz"
     print("  PASSED")
 
     return nodes, elements, u_nodal, sigma_ip
